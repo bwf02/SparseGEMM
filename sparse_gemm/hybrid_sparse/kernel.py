@@ -351,18 +351,66 @@ def hybrid_block_sparse_grouped_masked_naive(
 
 
 # ---------------------------------------------------------------------------
-# Unified architecture-aware dispatch (SM8x Ampere -> cp.async, SM90 -> WGMMA)
+# Unified architecture-aware dispatch (SM8x Ampere/Ada -> cp.async, SM90 -> WGMMA)
 # ---------------------------------------------------------------------------
+
+def _as_single_expert_view(packed_weight: HybridBlockSparseWeight) -> HybridBlockSparseWeight:
+    """Zero-copy E=1 view of a 2D [N, K] HybridBlockSparseWeight for Hopper grouped kernels."""
+    n, k = packed_weight.original_shape
+    return HybridBlockSparseWeight(
+        original_shape=(1, n, k),
+        layout=packed_weight.layout,
+        block_selector=packed_weight.block_selector.unsqueeze(0),
+        dense_values=packed_weight.dense_values.unsqueeze(0),
+        sparse_values=packed_weight.sparse_values.unsqueeze(0),
+        sparse_metadata=packed_weight.sparse_metadata.unsqueeze(0),
+        hardware_metadata=(
+            packed_weight.hardware_metadata.unsqueeze(0)
+            if packed_weight.hardware_metadata is not None
+            else None
+        ),
+    )
+
 
 def hybrid_block_sparse_gemm(
     a: torch.Tensor,
     packed_weight: HybridBlockSparseWeight,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Architecture-aware 2D BF16 HiBNM GEMM."""
+    """Architecture-aware 2D BF16 HiBNM GEMM (SM8x Ampere/Ada cp.async & SM90 Hopper WGMMA+TMA)."""
     major, _ = torch.cuda.get_device_capability(a.device)
     if major == 8:
         return hybrid_block_sparse_gemm_ampere_cp_async(a, packed_weight, out=out)
+    if (
+        major >= 9
+        and packed_weight.hardware_metadata is not None
+        and packed_weight.layout.block_h == 64
+        and packed_weight.layout.block_w == 64
+    ):
+        m, k = a.shape
+        n, wk = packed_weight.original_shape
+        if k != wk:
+            raise ValueError(f"activation K ({k}) must match weight K ({wk})")
+        out = _prepare_out((m, n), a, out)
+        packed_e1 = _as_single_expert_view(packed_weight)
+        masked_m = torch.tensor([m], dtype=torch.int32, device=a.device)
+        if m % 64 == 0:
+            hybrid_block_sparse_grouped_masked_wgmma_tma(
+                a.unsqueeze(0),
+                packed_e1,
+                masked_m,
+                out=out.unsqueeze(0),
+                expected_m=m,
+            )
+            return out
+        m_pad = ((m + 63) // 64) * 64
+        a_pad = torch.zeros((1, m_pad, k), dtype=a.dtype, device=a.device)
+        a_pad[0, :m].copy_(a)
+        out_pad = hybrid_block_sparse_grouped_masked_wgmma_tma(
+            a_pad, packed_e1, masked_m, expected_m=m
+        )
+        out.copy_(out_pad[0, :m])
+        return out
     return hybrid_block_sparse_gemm_naive(a, packed_weight, out=out)
 
 
@@ -372,13 +420,75 @@ def hybrid_block_sparse_grouped_masked(
     masked_m: torch.Tensor,
     out: Optional[torch.Tensor] = None,
     expected_m: Optional[int] = None,
+    use_active_expert_prebind: Optional[bool] = None,
+    use_bitmask_selector_fast_path: Optional[bool] = None,
+    scheduler_trace: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Architecture-aware Grouped Masked BF16 HiBNM GEMM (SM8x Ampere / SM90 Hopper)."""
+    """Architecture-aware Grouped Masked BF16 HiBNM GEMM (SM8x Ampere/Ada / SM90 Hopper)."""
     major, _ = torch.cuda.get_device_capability(a.device)
     if major == 8:
         return hybrid_block_sparse_grouped_masked_ampere_cp_async(
             a, packed_weight, masked_m, out=out, expected_m=expected_m
         )
     return hybrid_block_sparse_grouped_masked_wgmma_tma(
-        a, packed_weight, masked_m, out=out, expected_m=expected_m
+        a,
+        packed_weight,
+        masked_m,
+        out=out,
+        expected_m=expected_m,
+        use_active_expert_prebind=use_active_expert_prebind,
+        use_bitmask_selector_fast_path=use_bitmask_selector_fast_path,
+        scheduler_trace=scheduler_trace,
+    )
+
+
+def hybrid_block_sparse_grouped_contiguous(
+    a: torch.Tensor,
+    packed_weight: HybridBlockSparseWeight,
+    grouped_layout: torch.Tensor,
+    m_alignment: int,
+    out: Optional[torch.Tensor] = None,
+    active_tail_block: int = -1,
+) -> torch.Tensor:
+    """Architecture-aware Grouped Contiguous BF16 HiBNM GEMM (SM8x Ampere/Ada / SM90 Hopper)."""
+    major, _ = torch.cuda.get_device_capability(a.device)
+    if major >= 9:
+        return hybrid_block_sparse_grouped_contiguous_wgmma_tma(
+            a,
+            packed_weight,
+            grouped_layout,
+            m_alignment,
+            out=out,
+            active_tail_block=active_tail_block,
+        )
+    if major == 8:
+        experts, n, k = _validate_grouped_inputs(a, packed_weight, grouped_layout, 2)
+        out = _prepare_out((a.shape[0], n), a, out)
+        ends = grouped_layout.to(dtype=torch.int64)
+        starts = torch.zeros_like(ends)
+        if experts > 1:
+            starts[1:] = ends[:-1]
+        counts = (ends - starts).clamp(min=0)
+        max_m = int(counts.max().item()) if experts > 0 else 0
+        if max_m == 0:
+            return out
+        # Pack contiguous slices into masked layout and invoke single Ampere grouped kernel.
+        a_masked = torch.zeros((experts, max_m, k), dtype=a.dtype, device=a.device)
+        starts_cpu = starts.tolist()
+        counts_cpu = counts.tolist()
+        for e, (s, c) in enumerate(zip(starts_cpu, counts_cpu)):
+            if c > 0:
+                a_masked[e, :c].copy_(a[s : s + c])
+        out_masked = hybrid_block_sparse_grouped_masked_ampere_cp_async(
+            a_masked,
+            packed_weight,
+            counts.to(dtype=torch.int32),
+            expected_m=max_m,
+        )
+        for e, (s, c) in enumerate(zip(starts_cpu, counts_cpu)):
+            if c > 0:
+                out[s : s + c].copy_(out_masked[e, :c])
+        return out
+    return hybrid_block_sparse_grouped_contiguous_naive(
+        a, packed_weight, grouped_layout, m_alignment, out=out
     )
