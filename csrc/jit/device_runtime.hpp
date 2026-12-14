@@ -93,6 +93,9 @@ public:
                 return "100";
             return support_arch_family ? "100f" : "100a";
         }
+        if (major < 9) {
+            return std::to_string(major * 10 + minor);
+        }
         return std::to_string(major * 10 + minor) + (number_only ? "" : "a");
     }
 

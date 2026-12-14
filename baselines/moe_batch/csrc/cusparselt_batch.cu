@@ -141,7 +141,9 @@ void slidesparse_batch_destroy(void* opaque) {
   Context* ctx = static_cast<Context*>(opaque);
   if (!ctx) return;
   cusparseLtMatmulPlanDestroy(&ctx->plan);
+#if defined(CUSPARSELT_VERSION) && CUSPARSELT_VERSION >= 700
   cusparseLtMatmulAlgSelectionDestroy(&ctx->algorithm);
+#endif
   cusparseLtMatDescriptorDestroy(&ctx->output);
   cusparseLtMatDescriptorDestroy(&ctx->activation);
   cusparseLtMatDescriptorDestroy(&ctx->weight);
