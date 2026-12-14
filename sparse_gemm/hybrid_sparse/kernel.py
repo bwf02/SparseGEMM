@@ -106,11 +106,16 @@ def hybrid_block_sparse_gemm_ampere_cp_async(
     out = _prepare_out((a.shape[0], n), a, out)
     m = a.shape[0]
     if tile_m is None:
-        tile_m = 32 if m <= 32 else 64
+        if m <= 32:
+            tile_m = 32
+        elif m >= 256 and n >= 128 and ((m + 127) // 128) * ((n + 127) // 128) >= 128:
+            tile_m = 128
+        else:
+            tile_m = 64
     if tile_n is None:
         tile_n = 64 if tile_m == 32 else 128
     if num_stages is None:
-        num_stages = 3 if tile_n == 64 else 2
+        num_stages = 3 if (tile_n == 64 or (tile_m == 128 and tile_n == 128)) else 2
 
     import deep_gemm
 
@@ -151,11 +156,16 @@ def hybrid_block_sparse_grouped_masked_ampere_cp_async(
     if expected_m is None:
         expected_m = a.shape[1]
     if tile_m is None:
-        tile_m = 32 if expected_m <= 32 else 64
+        if expected_m <= 32:
+            tile_m = 32
+        elif expected_m >= 256 and n >= 128:
+            tile_m = 128
+        else:
+            tile_m = 64
     if tile_n is None:
         tile_n = 64 if tile_m == 32 else 128
     if num_stages is None:
-        num_stages = 3 if tile_n == 64 else 2
+        num_stages = 3 if (tile_n == 64 or (tile_m == 128 and tile_n == 128)) else 2
     out = _prepare_out((experts, a.shape[1], n), a, out)
 
     import deep_gemm

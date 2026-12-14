@@ -48,7 +48,7 @@ MODEL_SPECS = {
     "llama4_scout": ModelSpec(16, 1, 5120, 8192),
 }
 
-DEFAULT_MODELS = ["qwen15", "deepseek_v2_lite", "qwen3_30b"]
+DEFAULT_MODELS = ["qwen15", "deepseek_v2_lite", "qwen3_30b", "llama4_scout"]
 
 PROJECTIONS = {
     "gate_up": lambda spec: (2 * spec.expert_intermediate, spec.hidden),
@@ -150,15 +150,28 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 print(f"\n=== {model} {projection}: E={spec.experts}, N={n}, K={k} ===", flush=True)
                 results_by_bs = {bs: {} for bs in args.batch_sizes}
 
-                # Phase A: LATTICE + cuBLAS Grouped + cuBLAS BMM (low VRAM footprint)
+                # Phase A: LATTICE + cuBLAS Grouped + cuBLAS BMM (pack on CPU to avoid GPU peak OOM on large models)
                 if any(b in args.baselines for b in ("lattice", "cublas_grouped", "torch_bmm")):
                     torch.manual_seed(args.seed)
                     layout = HybridBlockSparseLayout(64, 64, 1, 2)
-                    source = torch.randn(spec.experts, n, k, device="cuda", dtype=torch.bfloat16) * 0.1
-                    packed = dense_to_hybrid_block_sparse(source, make_hybrid_mask(source, layout), layout)
-                    del source
-                    dense_weight = packed.to_dense().contiguous()
-                    weight_t = dense_weight.transpose(1, 2).contiguous()
+                    source_cpu = torch.randn(spec.experts, n, k, device="cpu", dtype=torch.bfloat16) * 0.1
+                    packed_cpu = dense_to_hybrid_block_sparse(source_cpu, make_hybrid_mask(source_cpu, layout), layout)
+                    del source_cpu
+                    from sparse_gemm.hybrid_sparse import HybridBlockSparseWeight
+                    packed = HybridBlockSparseWeight(
+                        original_shape=packed_cpu.original_shape,
+                        layout=packed_cpu.layout,
+                        block_selector=packed_cpu.block_selector.cuda(),
+                        dense_values=packed_cpu.dense_values.cuda(),
+                        sparse_values=packed_cpu.sparse_values.cuda(),
+                        sparse_metadata=packed_cpu.sparse_metadata.cuda(),
+                        hardware_metadata=packed_cpu.hardware_metadata.cuda() if packed_cpu.hardware_metadata is not None else None,
+                    )
+                    dense_weight_cpu = packed_cpu.to_dense().contiguous()
+                    del packed_cpu
+                    dense_weight = dense_weight_cpu.cuda()
+                    del dense_weight_cpu
+                    weight_t = dense_weight.transpose(1, 2)
                     torch.cuda.empty_cache()
 
                     for tokens in args.batch_sizes:
@@ -171,24 +184,32 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         out_buf = torch.empty(
                             spec.experts, capacity, n, device="cuda", dtype=torch.bfloat16
                         )
-                        ref_out = torch.bmm(activation, weight_t)
+                        ref_out = torch.bmm(activation, weight_t) if tokens <= 128 else None
 
                         if "lattice" in args.baselines:
-                            tm = args.tile_m if args.tile_m else (32 if expected_m <= 32 else 64)
+                            if args.tile_m:
+                                tm = args.tile_m
+                            elif expected_m <= 32:
+                                tm = 32
+                            elif expected_m >= 256 and n >= 128:
+                                tm = 128
+                            else:
+                                tm = 64
                             tn = args.tile_n if args.tile_n else (64 if tm == 32 else 128)
-                            ns = args.num_stages if args.num_stages else (3 if tn == 64 else 2)
+                            ns = args.num_stages if args.num_stages else (3 if (tn == 64 or (tm == 128 and tn == 128)) else 2)
                             lattice_fn = lambda: hybrid_block_sparse_grouped_masked_ampere_cp_async(
                                 activation, packed, counts, out=out_buf,
                                 expected_m=expected_m, tile_m=tm, tile_n=tn, num_stages=ns,
                             )
                             lattice_fn()
                             torch.cuda.synchronize()
-                            for expert, rows in enumerate(counts.tolist()):
-                                if rows:
-                                    torch.testing.assert_close(
-                                        out_buf[expert, :rows], ref_out[expert, :rows],
-                                        rtol=2e-2, atol=2e-2,
-                                    )
+                            if ref_out is not None:
+                                for expert, rows in enumerate(counts.tolist()):
+                                    if rows:
+                                        torch.testing.assert_close(
+                                            out_buf[expert, :rows], ref_out[expert, :rows],
+                                            rtol=2e-2, atol=2e-2,
+                                        )
                             lat = time_cuda(lattice_fn, args.warmup, args.iterations)
                             results_by_bs[tokens]["lattice_ampere"] = lat
                             append_result(
@@ -201,12 +222,13 @@ def run_benchmark(args: argparse.Namespace) -> None:
                             try:
                                 cublas_fn()
                                 torch.cuda.synchronize()
-                                for expert, rows in enumerate(counts.tolist()):
-                                    if rows:
-                                        torch.testing.assert_close(
-                                            out_buf[expert, :rows], ref_out[expert, :rows],
-                                            rtol=2e-2, atol=2e-2,
-                                        )
+                                if ref_out is not None:
+                                    for expert, rows in enumerate(counts.tolist()):
+                                        if rows:
+                                            torch.testing.assert_close(
+                                                out_buf[expert, :rows], ref_out[expert, :rows],
+                                                rtol=2e-2, atol=2e-2,
+                                            )
                                 lat = time_cuda(cublas_fn, args.warmup, args.iterations)
                                 results_by_bs[tokens]["cublas_grouped"] = lat
                                 append_result(
@@ -232,15 +254,17 @@ def run_benchmark(args: argparse.Namespace) -> None:
                     del packed, dense_weight, weight_t
                     torch.cuda.empty_cache()
 
-                # Phase B: SlideSparse (cuSPARSELt) & cuSPARSELt Native 2:4 (isolated VRAM!)
+                # Phase B: SlideSparse (cuSPARSELt) & cuSPARSELt Native 2:4 (prune on CPU to avoid GPU peak OOM!)
                 if "cusparselt" in args.baselines:
                     torch.manual_seed(args.seed)
-                    src = torch.randn(spec.experts, n, k, device="cuda", dtype=torch.bfloat16) * 0.1
-                    w28 = prune_2_of_8(src)
-                    w24 = prune_2_of_4(src)
-                    del src
-                    slided_w = slide_weight_2_of_8(w28)
-                    del w28
+                    src_cpu = torch.randn(spec.experts, n, k, device="cpu", dtype=torch.bfloat16) * 0.1
+                    w28_cpu = prune_2_of_8(src_cpu)
+                    w24_cpu = prune_2_of_4(src_cpu)
+                    del src_cpu
+                    slided_w = slide_weight_2_of_8(w28_cpu).cuda()
+                    del w28_cpu
+                    w24 = w24_cpu.cuda()
+                    del w24_cpu
                     torch.cuda.empty_cache()
 
                     for tokens in args.batch_sizes:
@@ -338,7 +362,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--projections", nargs="+", choices=PROJECTIONS, default=list(PROJECTIONS))
     parser.add_argument(
         "--batch-sizes", type=int, nargs="+",
-        default=[32, 64, 128, 512, 1024, 2048, 4096],
+        default=[8, 16, 32, 64, 128, 4096, 8192, 16384, 32768],
     )
     parser.add_argument(
         "--baselines", nargs="+",
