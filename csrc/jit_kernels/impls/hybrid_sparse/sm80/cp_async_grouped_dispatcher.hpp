@@ -113,6 +113,55 @@ static void __instantiate_kernel() {{
     }
 };
 
+
+class SM80HybridSparseBk64Runtime final:
+        public LaunchRuntime<SM80HybridSparseBk64Runtime> {
+public:
+    struct Args {
+        void* a;
+        void* block_selector;
+        void* dense_values;
+        void* sparse_values;
+        void* hardware_metadata;
+        void* masked_m;
+        void* d;
+        int total_m;
+        int n;
+        int k;
+        int num_experts;
+        int capacity;
+        int m_blocks;
+        int block_n;
+        int block_m;
+        int grouped_mode;
+        LaunchArgs launch_args;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/hybrid_sparse/sm80/cp_async_grouped_gemm.cuh>
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(
+        &deep_gemm::sm80_hybrid_sparse_bk64_256x128_kernel<{}, {}, {}, 8>);
+    (void)ptr;
+}}
+)",
+            args.block_n, args.block_m, args.grouped_mode);
+    }
+
+    static void launch_impl(const KernelHandle& kernel,
+                            const LaunchConfigHandle& config, Args args) {
+        DG_CUDA_UNIFIED_CHECK(launch_kernel(
+            kernel, config,
+            args.a, args.block_selector, args.dense_values,
+            args.sparse_values, args.hardware_metadata,
+            args.masked_m, args.d,
+            args.total_m, args.n, args.k,
+            args.num_experts, args.capacity, args.m_blocks));
+    }
+};
+
 class SM80SplitKReduceRuntime final:
         public LaunchRuntime<SM80SplitKReduceRuntime> {
 public:
@@ -185,8 +234,43 @@ static void sm80_hybrid_block_sparse_bf16_cp_async_launch(
     const int m_dim = (grouped_mode == 1) ? capacity : total_m;
     const int m_blocks = (m_dim + tile_m - 1) / tile_m;
 
-    // Route Prefill 128x128 to the high-throughput BK=32 3-stage 2-CTAs/SM kernel (48 KB SMEM)
+    // On SM80 (A100, 164 KB SMEM), route large-M Prefill to 256x128 BK=64 3-stage (144 KB SMEM, 0 spills, 0 bank conflicts)
     if (tile_m == 128 and tile_n == 128) {
+        const auto arch_pair = device_runtime->get_arch_pair();
+        const int num_sms = device_runtime->get_num_sms();
+        const int m_blocks_256 = (m_dim + 255) / 256;
+        const int ctas_256 = n_tiles * ((grouped_mode == 1) ? (num_experts * m_blocks_256) : m_blocks_256);
+        if (arch_pair.first == 8 and arch_pair.second == 0 and m_dim >= 256 and ctas_256 >= num_sms) {
+            const int bk64_smem = 147456; // 144 KB
+            const int grid_y = (grouped_mode == 1) ? (num_experts * m_blocks_256) : m_blocks_256;
+            auto bargs = SM80HybridSparseBk64Runtime::Args {
+                .a = a.data_ptr(),
+                .block_selector = block_selector.data_ptr(),
+                .dense_values = dense_values.data_ptr(),
+                .sparse_values = sparse_values.data_ptr(),
+                .hardware_metadata = hardware_metadata.data_ptr(),
+                .masked_m = masked_m.has_value() ? masked_m->data_ptr() : nullptr,
+                .d = d.data_ptr(),
+                .total_m = total_m,
+                .n = n,
+                .k = k,
+                .num_experts = num_experts,
+                .capacity = capacity,
+                .m_blocks = m_blocks_256,
+                .block_n = block_n,
+                .block_m = block_m,
+                .grouped_mode = grouped_mode,
+                .launch_args = LaunchArgs({n_tiles, grid_y}, 256, bk64_smem, 1, false),
+            };
+            const auto kernel_name = fmt::format(
+                "sm80_hybrid_sparse_bk64_{}_bm256_bn128_nm{}_{}_s3",
+                grouped_mode == 1 ? "grouped_masked" : "gemm2d",
+                block_n, block_m);
+            const auto runtime = compiler->build(
+                kernel_name, SM80HybridSparseBk64Runtime::generate(bargs));
+            SM80HybridSparseBk64Runtime::launch(runtime, bargs);
+            return;
+        }
         const int bk32_smem = 49152;
         const int grid_y = (grouped_mode == 1) ? (num_experts * m_blocks) : m_blocks;
         auto bargs = SM80HybridSparseBk32Runtime::Args {

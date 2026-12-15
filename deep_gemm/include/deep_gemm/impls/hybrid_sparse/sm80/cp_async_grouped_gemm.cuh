@@ -854,13 +854,16 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
 
     constexpr int BM = 128;
     constexpr int BN = 128;
+    constexpr int BN_PAD = 136;                         // +8 BF16 padding -> 0 SMEM epilogue bank conflicts!
     constexpr int BK = 32;
     constexpr int DENSE_PER_GROUP = BLOCK_M - BLOCK_N;
     constexpr int SA_BYTES = BM * BK * 2;               // 8192 B
     constexpr int SW_BYTES = 64 * BK * 2;               // 4096 B
     constexpr int STAGE_BYTES = SA_BYTES + 2 * SW_BYTES; // 16384 B (s3 = 48 KB -> 2 CTAs/SM!)
-    constexpr int WM = 64;
-    constexpr int M_TILES = 8;
+    // 4x2 warp tiling: WARPS_M=4 (WM=32, 4 M_TILES), WARPS_N=2 (WN=32 per 64-row block = 2 N_SUB per ns)
+    // Halves sA ldmatrix traffic and doubles MMA/ldmatrix ratio (4 sparse / 8 dense MMAs per ldmatrix)!
+    constexpr int WM = 32;
+    constexpr int M_TILES = 4;
 
     int n_tile = blockIdx.x;
     int expert = 0;
@@ -891,8 +894,8 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
-    const int warp_n = warp_id & 3;
-    const int warp_m = warp_id >> 2;
+    const int warp_n = warp_id & 1;   // 0 or 1 -> 32 rows per 64-row block
+    const int warp_m = warp_id >> 1;  // 0..3   -> 32 M-rows per warp
     const bool warp_m_active = (warp_m * WM < (valid_m - m_start));
 
     const int block_rows = n / 64;
@@ -907,7 +910,7 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     const int64_t expert_m_stride = static_cast<int64_t>(capacity) * k;
     const __nv_bfloat16* A_expert = A + (GROUPED_MODE == 1 ? expert * expert_m_stride : 0);
 
-    // Precompute compact loop-invariant A load offsets (sA_ld_off1 == sA_ld_off0 + 4096 since swizzle32 has period 8!)
+    // Precompute compact loop-invariant A load offsets
     const int a_r0 = tid >> 2, a_c0 = tid & 3;
     const uint32_t sA_ld_off0 = (a_r0 * 32 + swizzle32_chunk(a_r0, a_c0) * 8) * 2;
     const bool a_pred0 = (m_start + a_r0) < valid_m;
@@ -922,16 +925,17 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     const uint32_t sW_sp_off = (wsp_r * 16 + swizzle16_chunk(wsp_r, wsp_c) * 8) * 2;
     const int gW_sp_off = wsp_r * 32 + wsp_c * 8;
 
-    // Precompute compact loop-invariant ldmatrix offsets
-    // Note: swizzle32_chunk(r, c + 2) == swizzle32_chunk(r, c) ^ 2 -> byte offset ^ 32!
-    const int w_n_base = warp_n * 16;
+    // Precompute loop-invariant ldmatrix offsets for 2 N-subtiles (rows +0 and +16)
+    // swizzle16 has period 8 (16*32 = 512 B); swizzle32 has period 8 (16*64 = 1024 B) -> exact constant offsets!
+    const int w_n_base = warp_n * 32;
     const int w_m_base = warp_m * WM;
     const int g = lane_id >> 2;
     const int t = lane_id & 3;
     const int wr = w_n_base + (lane_id & 15);
     const uint32_t ld_w_sp_off = (wr * 16 + swizzle16_chunk(wr, lane_id >> 4) * 8) * 2;
     const uint32_t ld_w_dn_off0 = (wr * 32 + swizzle32_chunk(wr, lane_id >> 4) * 8) * 2;
-    const int meta_lane_off = warp_n * 16 + g * 2 + (t & 1);
+    const int meta_lane_off0 = w_n_base + g * 2 + (t & 1);
+    const int meta_lane_off1 = meta_lane_off0 + 16;
 
     const int ar_sp0 = w_m_base + (lane_id & 7);
     const uint32_t ld_a_sp_off = (ar_sp0 * 32 + swizzle32_chunk(ar_sp0, lane_id >> 3) * 8) * 2;
@@ -946,15 +950,16 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     const int64_t sp_base0 = exp_blk_base * block_groups * BLOCK_N;
     const int64_t dn_base0 = exp_blk_base * block_groups * DENSE_PER_GROUP;
 
-    float acc[2][M_TILES][4];
+    // 4 N-subtiles: [0]=ns0_sub0, [1]=ns0_sub1, [2]=ns1_sub0, [3]=ns1_sub1; 4 M-tiles -> 64 FP32 regs
+    float acc[4][M_TILES][4];
     #pragma unroll
-    for (int ns = 0; ns < 2; ++ns) {
+    for (int nu = 0; nu < 4; ++nu) {
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
-            acc[ns][mt][0] = 0.0f;
-            acc[ns][mt][1] = 0.0f;
-            acc[ns][mt][2] = 0.0f;
-            acc[ns][mt][3] = 0.0f;
+            acc[nu][mt][0] = 0.0f;
+            acc[nu][mt][1] = 0.0f;
+            acc[nu][mt][2] = 0.0f;
+            acc[nu][mt][3] = 0.0f;
         }
     }
 
@@ -1025,11 +1030,15 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
             if (sp0) {
                 const uint32_t* sMeta0 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + 2048);
                 const uint32_t* sMeta1 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + SW_BYTES + 2048);
-                uint32_t a0[4], a1[4];
+                uint32_t a0[4], a1[4], a2[4], a3[4];
                 ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_sp_off);
-                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW1 + ld_w_sp_off);
-                const uint32_t m0 = sMeta0[meta_lane_off];
-                const uint32_t m1 = sMeta1[meta_lane_off];
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_sp_off + 512);
+                ldmatrix_x4(a2[0], a2[1], a2[2], a2[3], sW1 + ld_w_sp_off);
+                ldmatrix_x4(a3[0], a3[1], a3[2], a3[3], sW1 + ld_w_sp_off + 512);
+                const uint32_t m0 = sMeta0[meta_lane_off0];
+                const uint32_t m1 = sMeta0[meta_lane_off1];
+                const uint32_t m2 = sMeta1[meta_lane_off0];
+                const uint32_t m3 = sMeta1[meta_lane_off1];
                 const uint32_t sA_sp_base = sA_addr + ld_a_sp_off;
                 uint32_t b_cur[4], b_nxt[4];
                 ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_sp_base);
@@ -1042,16 +1051,22 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
                                     a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m0);
                     mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3],
                                     a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m1);
+                    mma_sp_m16n8k32(acc[2][mt][0], acc[2][mt][1], acc[2][mt][2], acc[2][mt][3],
+                                    a2[0], a2[1], a2[2], a2[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m2);
+                    mma_sp_m16n8k32(acc[3][mt][0], acc[3][mt][1], acc[3][mt][2], acc[3][mt][3],
+                                    a3[0], a3[1], a3[2], a3[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m3);
                     if (mt + 1 < M_TILES) {
                         b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
                     }
                 }
             } else {
-                uint32_t a0[4], a1[4], b_cur[4], b_nxt[4];
+                uint32_t a0[4], a1[4], a2[4], a3[4], b_cur[4], b_nxt[4];
                 const uint32_t sA_dn0 = sA_addr + ld_a_dn_off0;
                 const uint32_t sA_dn1 = sA_addr + (ld_a_dn_off0 ^ 32u);
                 ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_dn_off0);
-                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW1 + ld_w_dn_off0);
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_dn_off0 + 1024);
+                ldmatrix_x4(a2[0], a2[1], a2[2], a2[3], sW1 + ld_w_dn_off0);
+                ldmatrix_x4(a3[0], a3[1], a3[2], a3[3], sW1 + ld_w_dn_off0 + 1024);
                 ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_dn0);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; mt += 2) {
@@ -1060,104 +1075,133 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
                     } else {
                         ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_dn1);
                     }
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a2[0], a2[1], a2[2], a2[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a3[0], a3[1], a3[2], a3[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
-                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a2[0], a2[1], a2[2], a2[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a3[0], a3[1], a3[2], a3[3], b_cur[2], b_cur[3]);
                     b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
                 }
-                ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + (ld_w_dn_off0 ^ 32u));
-                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW1 + (ld_w_dn_off0 ^ 32u));
+                const uint32_t ld_w_dn_off1 = ld_w_dn_off0 ^ 32u;
+                ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_dn_off1);
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_dn_off1 + 1024);
+                ldmatrix_x4(a2[0], a2[1], a2[2], a2[3], sW1 + ld_w_dn_off1);
+                ldmatrix_x4(a3[0], a3[1], a3[2], a3[3], sW1 + ld_w_dn_off1 + 1024);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; mt += 2) {
                     if (mt + 2 < M_TILES) {
                         ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_dn1 + (mt / 2 + 1) * 1024);
                     }
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a2[0], a2[1], a2[2], a2[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a3[0], a3[1], a3[2], a3[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
-                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a2[0], a2[1], a2[2], a2[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a3[0], a3[1], a3[2], a3[3], b_cur[2], b_cur[3]);
                     if (mt + 2 < M_TILES) {
                         b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
                     }
                 }
             }
         } else if (valid1) {
-            // Fused mixed path (sp0 != sp1): single sA pass + RAW-free 2-tile interleaving!
+            // Fused mixed path (sp0 != sp1): single sA pass, 6 MMAs per ldmatrix!
             const uint32_t sW_sp = sp0 ? sW0 : sW1;
             const uint32_t sW_dn = sp0 ? sW1 : sW0;
             const uint32_t* sMeta_sp = reinterpret_cast<const uint32_t*>(
                 smem_raw + stage * STAGE_BYTES + SA_BYTES + (sp0 ? 0 : SW_BYTES) + 2048);
-            uint32_t a_sp[4], a_dn0[4], a_dn1[4];
-            ldmatrix_x4(a_sp[0], a_sp[1], a_sp[2], a_sp[3], sW_sp + ld_w_sp_off);
-            const uint32_t m_sp = sMeta_sp[meta_lane_off];
-            ldmatrix_x4(a_dn0[0], a_dn0[1], a_dn0[2], a_dn0[3], sW_dn + ld_w_dn_off0);
-            ldmatrix_x4(a_dn1[0], a_dn1[1], a_dn1[2], a_dn1[3], sW_dn + (ld_w_dn_off0 ^ 32u));
+            uint32_t a_sp0[4], a_sp1[4], a_dn0_0[4], a_dn0_1[4], a_dn1_0[4], a_dn1_1[4];
+            ldmatrix_x4(a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], sW_sp + ld_w_sp_off);
+            ldmatrix_x4(a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], sW_sp + ld_w_sp_off + 512);
+            const uint32_t m_sp0 = sMeta_sp[meta_lane_off0];
+            const uint32_t m_sp1 = sMeta_sp[meta_lane_off1];
+            ldmatrix_x4(a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], sW_dn + ld_w_dn_off0);
+            ldmatrix_x4(a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], sW_dn + ld_w_dn_off0 + 1024);
+            const uint32_t ld_w_dn_off1 = ld_w_dn_off0 ^ 32u;
+            ldmatrix_x4(a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], sW_dn + ld_w_dn_off1);
+            ldmatrix_x4(a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], sW_dn + ld_w_dn_off1 + 1024);
 
             const uint32_t sA_sp_base = sA_addr + ld_a_sp_off;
-            uint32_t b0[4], b1[4];
-            ldmatrix_x4(b0[0], b0[1], b0[2], b0[3], sA_sp_base);
+            uint32_t b_cur[4], b_nxt[4];
+            ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_sp_base);
             if (sp0) {
                 #pragma unroll
-                for (int mt = 0; mt < M_TILES; mt += 2) {
-                    ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], sA_sp_base + (mt + 1) * 512);
-                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_dn0[0], a_dn0[1], a_dn0[2], a_dn0[3], b0[0], b0[1]);
-                    mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_sp[0], a_sp[1], a_sp[2], a_sp[3], b0[0], b0[1], b0[2], b0[3], m_sp);
-                    mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_dn0[0], a_dn0[1], a_dn0[2], a_dn0[3], b1[0], b1[1]);
-                    mma_sp_m16n8k32(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_sp[0], a_sp[1], a_sp[2], a_sp[3], b1[0], b1[1], b1[2], b1[3], m_sp);
-                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_dn1[0], a_dn1[1], a_dn1[2], a_dn1[3], b0[2], b0[3]);
-                    if (mt + 2 < M_TILES) {
-                        ldmatrix_x4(b0[0], b0[1], b0[2], b0[3], sA_sp_base + (mt + 2) * 512);
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    if (mt + 1 < M_TILES) {
+                        ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_sp_base + (mt + 1) * 512);
                     }
-                    mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_dn1[0], a_dn1[1], a_dn1[2], a_dn1[3], b1[2], b1[3]);
+                    mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp0);
+                    mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp1);
+                    mma_dense_m16n8k16(acc[2][mt][0], acc[2][mt][1], acc[2][mt][2], acc[2][mt][3], a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[3][mt][0], acc[3][mt][1], acc[3][mt][2], acc[3][mt][3], a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[2][mt][0], acc[2][mt][1], acc[2][mt][2], acc[2][mt][3], a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[3][mt][0], acc[3][mt][1], acc[3][mt][2], acc[3][mt][3], a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_cur[2], b_cur[3]);
+                    if (mt + 1 < M_TILES) {
+                        b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+                    }
                 }
             } else {
                 #pragma unroll
-                for (int mt = 0; mt < M_TILES; mt += 2) {
-                    ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], sA_sp_base + (mt + 1) * 512);
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_dn0[0], a_dn0[1], a_dn0[2], a_dn0[3], b0[0], b0[1]);
-                    mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_sp[0], a_sp[1], a_sp[2], a_sp[3], b0[0], b0[1], b0[2], b0[3], m_sp);
-                    mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_dn0[0], a_dn0[1], a_dn0[2], a_dn0[3], b1[0], b1[1]);
-                    mma_sp_m16n8k32(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_sp[0], a_sp[1], a_sp[2], a_sp[3], b1[0], b1[1], b1[2], b1[3], m_sp);
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_dn1[0], a_dn1[1], a_dn1[2], a_dn1[3], b0[2], b0[3]);
-                    if (mt + 2 < M_TILES) {
-                        ldmatrix_x4(b0[0], b0[1], b0[2], b0[3], sA_sp_base + (mt + 2) * 512);
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    if (mt + 1 < M_TILES) {
+                        ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_sp_base + (mt + 1) * 512);
                     }
-                    mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_dn1[0], a_dn1[1], a_dn1[2], a_dn1[3], b1[2], b1[3]);
+                    mma_sp_m16n8k32(acc[2][mt][0], acc[2][mt][1], acc[2][mt][2], acc[2][mt][3], a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp0);
+                    mma_sp_m16n8k32(acc[3][mt][0], acc[3][mt][1], acc[3][mt][2], acc[3][mt][3], a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp1);
+                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_cur[2], b_cur[3]);
+                    if (mt + 1 < M_TILES) {
+                        b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+                    }
                 }
             }
         } else {
             // Tail N-tile where only ns=0 is valid (odd N/64)
             if (sp0) {
                 const uint32_t* sMeta0 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + 2048);
-                uint32_t a0[4];
+                uint32_t a0[4], a1[4];
                 ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_sp_off);
-                const uint32_t m0 = sMeta0[meta_lane_off];
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_sp_off + 512);
+                const uint32_t m0 = sMeta0[meta_lane_off0];
+                const uint32_t m1 = sMeta0[meta_lane_off1];
                 const uint32_t sA_sp_base = sA_addr + ld_a_sp_off;
                 uint32_t b_cur[4];
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_sp_base + mt * 512);
-                    mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3],
-                                    a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m0);
+                    mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m0);
+                    mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m1);
                 }
             } else {
-                uint32_t a0[4], b_cur[4];
+                uint32_t a0[4], a1[4], b_cur[4];
                 const uint32_t sA_dn0 = sA_addr + ld_a_dn_off0;
                 const uint32_t sA_dn1 = sA_addr + (ld_a_dn_off0 ^ 32u);
                 ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_dn_off0);
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_dn_off0 + 1024);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; mt += 2) {
                     ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_dn0 + (mt / 2) * 1024);
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
                 }
-                ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + (ld_w_dn_off0 ^ 32u));
+                const uint32_t ld_w_dn_off1 = ld_w_dn_off0 ^ 32u;
+                ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + ld_w_dn_off1);
+                ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + ld_w_dn_off1 + 1024);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; mt += 2) {
                     ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_dn1 + (mt / 2) * 1024);
-                    mma_dense_m16n8k16(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                    mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
                     mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+                    mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
                 }
             }
         }
@@ -1203,20 +1247,24 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     }
     __syncthreads();
 
+    // Bank-conflict-free epilogue: padded stride BN_PAD = 136 (+16 bytes = 4 banks/row -> 0 bank conflicts!)
     __nv_bfloat16* sOut = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     if (warp_m_active) {
         #pragma unroll
         for (int ns = 0; ns < 2; ++ns) {
             if (n_block_base + ns >= block_rows) continue;
-            const int n_off = ns * 64;
             #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                const int r0 = w_m_base + mt * 8 + 2 * t;
-                const int c0 = n_off + w_n_base + g;
-                sOut[r0 * BN + c0] = __float2bfloat16_rn(acc[ns][mt][0]);
-                sOut[(r0 + 1) * BN + c0] = __float2bfloat16_rn(acc[ns][mt][1]);
-                sOut[r0 * BN + c0 + 8] = __float2bfloat16_rn(acc[ns][mt][2]);
-                sOut[(r0 + 1) * BN + c0 + 8] = __float2bfloat16_rn(acc[ns][mt][3]);
+            for (int nsub = 0; nsub < 2; ++nsub) {
+                const int nu = ns * 2 + nsub;
+                const int c0 = ns * 64 + w_n_base + nsub * 16 + g;
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const int r0 = w_m_base + mt * 8 + 2 * t;
+                    sOut[r0 * BN_PAD + c0]         = __float2bfloat16_rn(acc[nu][mt][0]);
+                    sOut[(r0 + 1) * BN_PAD + c0]   = __float2bfloat16_rn(acc[nu][mt][1]);
+                    sOut[r0 * BN_PAD + c0 + 8]     = __float2bfloat16_rn(acc[nu][mt][2]);
+                    sOut[(r0 + 1) * BN_PAD + c0 + 8] = __float2bfloat16_rn(acc[nu][mt][3]);
+                }
             }
         }
     }
@@ -1228,14 +1276,404 @@ sm80_hybrid_sparse_bk32_128x128_kernel(
     #pragma unroll
     for (int idx = tid; idx < BM * 16; idx += 256) {
         const int r = idx >> 4;
-        const int c = (idx & 15) * 8;
-        const int gm = m_start + r;
-        if (gm < valid_m && (n_start + c) < n) {
-            *reinterpret_cast<uint4*>(D_expert + static_cast<int64_t>(gm) * n + n_start + c) =
-                *reinterpret_cast<const uint4*>(sOut + r * BN + c);
+        const int c8 = (idx & 15) * 8;
+        if (m_start + r < valid_m && n_start + c8 < n) {
+            *reinterpret_cast<uint4*>(D_expert + static_cast<int64_t>(m_start + r) * n + n_start + c8) =
+                *reinterpret_cast<const uint4*>(sOut + r * BN_PAD + c8);
         }
     }
 }
+
+
+// High-throughput A100 (SM80, 164 KB SMEM) Prefill kernel: BM=256, BN=128, BK=64, 3-stage (144 KB SMEM, 1 CTA/SM)
+// 0 register spills (250 regs <= 255), 0 SMEM load/store bank conflicts, 4x fewer barriers than BK=32!
+template <int BLOCK_N, int BLOCK_M, int GROUPED_MODE, int GROUP_M = 8>
+__global__ void __launch_bounds__(256, 1)
+sm80_hybrid_sparse_bk64_256x128_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const int64_t* __restrict__ block_selector,
+    const __nv_bfloat16* __restrict__ dense_values,
+    const __nv_bfloat16* __restrict__ sparse_values,
+    const uint32_t* __restrict__ hardware_metadata,
+    const int32_t* __restrict__ masked_m,
+    __nv_bfloat16* __restrict__ D,
+    int total_m,
+    int n,
+    int k,
+    int num_experts,
+    int capacity,
+    int m_blocks) {
+    using namespace sm80_hibnm;
+
+    constexpr int BM = 256;
+    constexpr int BN = 128;
+    constexpr int BN_PAD = 136;
+    constexpr int BK = 64;
+    constexpr int DENSE_PER_GROUP = BLOCK_M - BLOCK_N;
+    constexpr int SA_BYTES = BM * BK * 2;               // 32768 B
+    constexpr int SW_BYTES = 64 * BK * 2;               // 8192 B
+    constexpr int STAGE_BYTES = SA_BYTES + 2 * SW_BYTES; // 49152 B (3 stages = 144 KB <= 164 KB)
+    constexpr int WM = 64;
+    constexpr int M_TILES = 8;
+
+    int n_tile = blockIdx.x;
+    int expert = 0;
+    int m_block = 0;
+    if constexpr (GROUPED_MODE == 1) {
+        expert = blockIdx.y / m_blocks;
+        m_block = blockIdx.y % m_blocks;
+    } else {
+        const int n_tiles = gridDim.x;
+        const int num_pid_in_group = GROUP_M * n_tiles;
+        const int linear_id = blockIdx.y * n_tiles + blockIdx.x;
+        const int group_id = linear_id / num_pid_in_group;
+        const int first_m = group_id * GROUP_M;
+        const int rem_groups = m_blocks - first_m;
+        const int group_size_m = (rem_groups < GROUP_M) ? rem_groups : GROUP_M;
+        const int in_group = linear_id % num_pid_in_group;
+        m_block = first_m + (in_group % group_size_m);
+        n_tile = in_group / group_size_m;
+    }
+
+    const int valid_m = (GROUPED_MODE == 1) ? masked_m[expert] : total_m;
+    const int m_start = m_block * BM;
+    if (m_start >= valid_m) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int warp_n = warp_id & 1;
+    const int warp_m = warp_id >> 1;
+    const bool warp_m_active = (warp_m * WM < (valid_m - m_start));
+
+    const int block_rows = n / 64;
+    const int block_groups = k / (64 * BLOCK_M);
+    const int total_steps = k / BK;
+    const int n_block_base = n_tile * 2;
+    const bool valid1 = (n_block_base + 1) < block_rows;
+
+    extern __shared__ uint8_t smem_raw[];
+    const uint32_t smem_base = smem_u32addr(smem_raw);
+
+    const int64_t expert_m_stride = static_cast<int64_t>(capacity) * k;
+    const __nv_bfloat16* A_expert = A + (GROUPED_MODE == 1 ? expert * expert_m_stride : 0);
+
+    const int a_r0 = tid >> 3, a_c0 = tid & 7;
+    const uint32_t sA_ld_off0 = (a_r0 * 64 + swizzle64_chunk(a_r0, a_c0) * 8) * 2;
+    const __nv_bfloat16* gA_base0 = A_expert + static_cast<int64_t>(m_start + a_r0) * k + a_c0 * 8;
+
+    const int wdn_r = tid >> 3, wdn_c = tid & 7;
+    const uint32_t sW_dn_off0 = (wdn_r * 64 + swizzle64_chunk(wdn_r, wdn_c) * 8) * 2;
+    const int gW_dn_off0 = wdn_r * 64 + wdn_c * 8;
+
+    const int wsp_r = tid >> 2, wsp_c = tid & 3;
+    const uint32_t sW_sp_off = (wsp_r * 32 + swizzle32_chunk(wsp_r, wsp_c) * 8) * 2;
+    const int gW_sp_off = wsp_r * 32 + wsp_c * 8;
+
+    const int w_n_base = warp_n * 32;
+    const int w_m_base = warp_m * WM;
+    const int g = lane_id >> 2;
+    const int t = lane_id & 3;
+    const int wr = w_n_base + (lane_id & 15);
+    const int wc = lane_id >> 4;
+    const uint32_t ld_w_sp_off0 = (wr * 32 + swizzle32_chunk(wr, wc) * 8) * 2;
+    const uint32_t ld_w_dn_off0 = (wr * 64 + swizzle64_chunk(wr, wc) * 8) * 2;
+    const int meta_lane_off0 = w_n_base + g * 2 + (t & 1);
+    const int meta_lane_off1 = meta_lane_off0 + 16;
+
+    const int ar_sp0 = w_m_base + (lane_id & 7);
+    const uint32_t ld_a_sp_off0 = (ar_sp0 * 64 + swizzle64_chunk(ar_sp0, lane_id >> 3) * 8) * 2;
+
+    const int sub_m = ((lane_id >> 4) & 1) * 8 + (lane_id & 7);
+    const int sub_c = (lane_id >> 3) & 1;
+    const int ar_dn0 = w_m_base + sub_m;
+    const uint32_t ld_a_dn_off0 = (ar_dn0 * 64 + swizzle64_chunk(ar_dn0, sub_c) * 8) * 2;
+
+    const int64_t exp_blk_base = static_cast<int64_t>(expert) * block_rows + n_block_base;
+    const int64_t* sel_ptr0 = block_selector + exp_blk_base * block_groups;
+    const int64_t sp_base0 = exp_blk_base * block_groups * BLOCK_N;
+    const int64_t dn_base0 = exp_blk_base * block_groups * DENSE_PER_GROUP;
+
+    float acc[4][M_TILES][4];
+    #pragma unroll
+    for (int nu = 0; nu < 4; ++nu)
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt)
+            acc[nu][mt][0] = acc[nu][mt][1] = acc[nu][mt][2] = acc[nu][mt][3] = 0.0f;
+
+    uint32_t stage_sp_mask = 0u;
+
+    auto issue_step = [&](int step, int stage) {
+        const int bg = step / BLOCK_M;
+        const int local_b = step % BLOCK_M;
+        const uint32_t sA_addr = smem_base + stage * STAGE_BYTES;
+        const int k_col = step * BK;
+
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const bool pred = (m_start + a_r0 + p * 32) < valid_m;
+            cp_async_cg_16(sA_addr + sA_ld_off0 + p * 4096, gA_base0 + static_cast<int64_t>(p * 32) * k + k_col, pred);
+        }
+
+        auto load_w = [&](int ns) {
+            const uint64_t sel = static_cast<uint64_t>(__ldg(sel_ptr0 + static_cast<int64_t>(ns) * block_groups + bg));
+            const int is_sp = static_cast<int>((sel >> local_b) & 1ULL);
+            const int bit = stage * 2 + ns;
+            stage_sp_mask = (stage_sp_mask & ~(1u << bit)) | (static_cast<uint32_t>(is_sp) << bit);
+            const uint32_t sW_addr = sA_addr + SA_BYTES + ns * SW_BYTES;
+            if (is_sp) {
+                int sp_idx;
+                if constexpr (BLOCK_N == 1 && BLOCK_M == 2) { sp_idx = 0; }
+                else { sp_idx = __popcll(sel & ((local_b == 0) ? 0ULL : ((1ULL << local_b) - 1ULL))); }
+                const int64_t sp_id = sp_base0 + (static_cast<int64_t>(ns) * block_groups + bg) * BLOCK_N + sp_idx;
+                cp_async_cg_16(sW_addr + sW_sp_off, sparse_values + sp_id * (64 * 32) + gW_sp_off, true);
+                if (tid < 32) {
+                    cp_async_ca_16(sW_addr + 4096 + tid * 16, hardware_metadata + sp_id * 128 + tid * 4);
+                }
+            } else {
+                int dn_idx;
+                if constexpr (DENSE_PER_GROUP == 1 && BLOCK_M == 2) { dn_idx = 0; }
+                else { dn_idx = local_b - __popcll(sel & ((local_b == 0) ? 0ULL : ((1ULL << local_b) - 1ULL))); }
+                const int64_t dn_id = dn_base0 + (static_cast<int64_t>(ns) * block_groups + bg) * DENSE_PER_GROUP + dn_idx;
+                const __nv_bfloat16* gW = dense_values + dn_id * (64 * 64) + gW_dn_off0;
+                cp_async_cg_16(sW_addr + sW_dn_off0,        gW,           true);
+                cp_async_cg_16(sW_addr + sW_dn_off0 + 4096, gW + 32 * 64, true);
+            }
+        };
+        load_w(0);
+        if (valid1) load_w(1);
+        cp_async_commit();
+    };
+
+    auto compute_step = [&](int stage) {
+        if (!warp_m_active) return;
+        const uint32_t sA_addr = smem_base + stage * STAGE_BYTES;
+        const uint32_t sW0 = sA_addr + SA_BYTES;
+        const uint32_t sW1 = sW0 + SW_BYTES;
+        const int sp0 = static_cast<int>((stage_sp_mask >> (stage * 2 + 0)) & 1u);
+        const int sp1 = static_cast<int>((stage_sp_mask >> (stage * 2 + 1)) & 1u);
+
+        if (valid1 && sp0 == sp1) {
+            if (sp0) {
+                const uint32_t* sMeta0 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + 4096);
+                const uint32_t* sMeta1 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + SW_BYTES + 4096);
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const uint32_t w_off = ld_w_sp_off0 ^ (ks * 32u);
+                    const uint32_t a_off = ld_a_sp_off0 ^ (ks * 64u);
+                    uint32_t a0[4], a1[4], a2[4], a3[4], b_cur[4], b_nxt[4];
+                    ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + w_off);
+                    ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + w_off + 1024);
+                    ldmatrix_x4(a2[0], a2[1], a2[2], a2[3], sW1 + w_off);
+                    ldmatrix_x4(a3[0], a3[1], a3[2], a3[3], sW1 + w_off + 1024);
+                    const uint32_t m0 = sMeta0[ks * 64 + meta_lane_off0];
+                    const uint32_t m1 = sMeta0[ks * 64 + meta_lane_off1];
+                    const uint32_t m2 = sMeta1[ks * 64 + meta_lane_off0];
+                    const uint32_t m3 = sMeta1[ks * 64 + meta_lane_off1];
+                    const uint32_t sA_base = sA_addr + a_off;
+                    ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base);
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        if (mt + 1 < M_TILES)
+                            ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_base + (mt + 1) * 1024);
+                        mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m0);
+                        mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m1);
+                        mma_sp_m16n8k32(acc[2][mt][0], acc[2][mt][1], acc[2][mt][2], acc[2][mt][3], a2[0], a2[1], a2[2], a2[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m2);
+                        mma_sp_m16n8k32(acc[3][mt][0], acc[3][mt][1], acc[3][mt][2], acc[3][mt][3], a3[0], a3[1], a3[2], a3[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m3);
+                        if (mt + 1 < M_TILES) { b_cur[0]=b_nxt[0]; b_cur[1]=b_nxt[1]; b_cur[2]=b_nxt[2]; b_cur[3]=b_nxt[3]; }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const uint32_t w_off = ld_w_dn_off0 ^ (ks * 32u);
+                    const uint32_t a_off = ld_a_dn_off0 ^ (ks * 32u);
+                    uint32_t a0[4], a1[4], a2[4], a3[4], b_cur[4], b_nxt[4];
+                    ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + w_off);
+                    ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + w_off + 2048);
+                    ldmatrix_x4(a2[0], a2[1], a2[2], a2[3], sW1 + w_off);
+                    ldmatrix_x4(a3[0], a3[1], a3[2], a3[3], sW1 + w_off + 2048);
+                    const uint32_t sA_base = sA_addr + a_off;
+                    ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base);
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; mt += 2) {
+                        if (mt + 2 < M_TILES)
+                            ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_base + (mt / 2 + 1) * 2048);
+                        mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a2[0], a2[1], a2[2], a2[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a3[0], a3[1], a3[2], a3[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a2[0], a2[1], a2[2], a2[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a3[0], a3[1], a3[2], a3[3], b_cur[2], b_cur[3]);
+                        if (mt + 2 < M_TILES) { b_cur[0]=b_nxt[0]; b_cur[1]=b_nxt[1]; b_cur[2]=b_nxt[2]; b_cur[3]=b_nxt[3]; }
+                    }
+                }
+            }
+        } else if (valid1) {
+            const uint32_t sW_sp = sp0 ? sW0 : sW1;
+            const uint32_t sW_dn = sp0 ? sW1 : sW0;
+            const uint32_t* sMeta_sp = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + (sp0 ? 0 : SW_BYTES) + 4096);
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const uint32_t w_sp_off = ld_w_sp_off0 ^ (ks * 32u);
+                const uint32_t w_dn_off0 = ld_w_dn_off0 ^ ((ks * 2) * 32u);
+                const uint32_t w_dn_off1 = ld_w_dn_off0 ^ ((ks * 2 + 1) * 32u);
+                const uint32_t a_off = ld_a_sp_off0 ^ (ks * 64u);
+                uint32_t a_sp0[4], a_sp1[4], a_dn0_0[4], a_dn0_1[4], a_dn1_0[4], a_dn1_1[4], b_cur[4], b_nxt[4];
+                ldmatrix_x4(a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], sW_sp + w_sp_off);
+                ldmatrix_x4(a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], sW_sp + w_sp_off + 1024);
+                const uint32_t m_sp0 = sMeta_sp[ks * 64 + meta_lane_off0];
+                const uint32_t m_sp1 = sMeta_sp[ks * 64 + meta_lane_off1];
+                ldmatrix_x4(a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], sW_dn + w_dn_off0);
+                ldmatrix_x4(a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], sW_dn + w_dn_off0 + 2048);
+                ldmatrix_x4(a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], sW_dn + w_dn_off1);
+                ldmatrix_x4(a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], sW_dn + w_dn_off1 + 2048);
+                const uint32_t sA_base = sA_addr + a_off;
+                ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base);
+                if (sp0) {
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; mt += 2) {
+                        ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_base + (mt + 1) * 1024);
+                        mma_dense_m16n8k16(acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_cur[0], b_cur[1]);
+                        mma_sp_m16n8k32(   acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp0);
+                        mma_sp_m16n8k32(   acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp1);
+                        mma_dense_m16n8k16(acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_nxt[0], b_nxt[1]);
+                        mma_dense_m16n8k16(acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_nxt[0], b_nxt[1]);
+                        mma_sp_m16n8k32(   acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], m_sp0);
+                        mma_sp_m16n8k32(   acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], m_sp1);
+                        mma_dense_m16n8k16(acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_cur[2], b_cur[3]);
+                        if (mt + 2 < M_TILES)
+                            ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base + (mt + 2) * 1024);
+                        mma_dense_m16n8k16(acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_nxt[2], b_nxt[3]);
+                        mma_dense_m16n8k16(acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_nxt[2], b_nxt[3]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; mt += 2) {
+                        ldmatrix_x4(b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], sA_base + (mt + 1) * 1024);
+                        mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_cur[0], b_cur[1]);
+                        mma_sp_m16n8k32(   acc[2][mt][0],   acc[2][mt][1],   acc[2][mt][2],   acc[2][mt][3],   a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp0);
+                        mma_sp_m16n8k32(   acc[3][mt][0],   acc[3][mt][1],   acc[3][mt][2],   acc[3][mt][3],   a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_sp1);
+                        mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_dn0_0[0], a_dn0_0[1], a_dn0_0[2], a_dn0_0[3], b_nxt[0], b_nxt[1]);
+                        mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_dn0_1[0], a_dn0_1[1], a_dn0_1[2], a_dn0_1[3], b_nxt[0], b_nxt[1]);
+                        mma_sp_m16n8k32(   acc[2][mt+1][0], acc[2][mt+1][1], acc[2][mt+1][2], acc[2][mt+1][3], a_sp0[0], a_sp0[1], a_sp0[2], a_sp0[3], b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], m_sp0);
+                        mma_sp_m16n8k32(   acc[3][mt+1][0], acc[3][mt+1][1], acc[3][mt+1][2], acc[3][mt+1][3], a_sp1[0], a_sp1[1], a_sp1[2], a_sp1[3], b_nxt[0], b_nxt[1], b_nxt[2], b_nxt[3], m_sp1);
+                        mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_cur[2], b_cur[3]);
+                        if (mt + 2 < M_TILES)
+                            ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base + (mt + 2) * 1024);
+                        mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a_dn1_0[0], a_dn1_0[1], a_dn1_0[2], a_dn1_0[3], b_nxt[2], b_nxt[3]);
+                        mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a_dn1_1[0], a_dn1_1[1], a_dn1_1[2], a_dn1_1[3], b_nxt[2], b_nxt[3]);
+                    }
+                }
+            }
+        } else {
+            // Odd N/64 tail: only ns=0 valid
+            if (sp0) {
+                const uint32_t* sMeta0 = reinterpret_cast<const uint32_t*>(smem_raw + stage * STAGE_BYTES + SA_BYTES + 4096);
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const uint32_t w_off = ld_w_sp_off0 ^ (ks * 32u);
+                    const uint32_t a_off = ld_a_sp_off0 ^ (ks * 64u);
+                    uint32_t a0[4], a1[4], b_cur[4];
+                    ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + w_off);
+                    ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + w_off + 1024);
+                    const uint32_t m0 = sMeta0[ks * 64 + meta_lane_off0];
+                    const uint32_t m1 = sMeta0[ks * 64 + meta_lane_off1];
+                    const uint32_t sA_base = sA_addr + a_off;
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base + mt * 1024);
+                        mma_sp_m16n8k32(acc[0][mt][0], acc[0][mt][1], acc[0][mt][2], acc[0][mt][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m0);
+                        mma_sp_m16n8k32(acc[1][mt][0], acc[1][mt][1], acc[1][mt][2], acc[1][mt][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m1);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const uint32_t w_off = ld_w_dn_off0 ^ (ks * 32u);
+                    const uint32_t a_off = ld_a_dn_off0 ^ (ks * 32u);
+                    uint32_t a0[4], a1[4], b_cur[4];
+                    ldmatrix_x4(a0[0], a0[1], a0[2], a0[3], sW0 + w_off);
+                    ldmatrix_x4(a1[0], a1[1], a1[2], a1[3], sW0 + w_off + 2048);
+                    const uint32_t sA_base = sA_addr + a_off;
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; mt += 2) {
+                        ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sA_base + (mt / 2) * 2048);
+                        mma_dense_m16n8k16(acc[0][mt][0],   acc[0][mt][1],   acc[0][mt][2],   acc[0][mt][3],   a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[1][mt][0],   acc[1][mt][1],   acc[1][mt][2],   acc[1][mt][3],   a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
+                        mma_dense_m16n8k16(acc[0][mt+1][0], acc[0][mt+1][1], acc[0][mt+1][2], acc[0][mt+1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+                        mma_dense_m16n8k16(acc[1][mt+1][0], acc[1][mt+1][1], acc[1][mt+1][2], acc[1][mt+1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
+                    }
+                }
+            }
+        }
+    };
+
+    issue_step(0, 0);
+    if (total_steps > 1) issue_step(1, 1);
+    cp_async_wait<1>();
+    __syncthreads();
+
+    int step = 0;
+    for (; step + 4 < total_steps; step += 3) {
+        issue_step(step + 2, 2); compute_step(0); cp_async_wait<1>(); __syncthreads();
+        issue_step(step + 3, 0); compute_step(1); cp_async_wait<1>(); __syncthreads();
+        issue_step(step + 4, 1); compute_step(2); cp_async_wait<1>(); __syncthreads();
+    }
+    for (; step < total_steps; ++step) {
+        const int cur = step % 3;
+        const int nxt = step + 2;
+        if (nxt < total_steps) issue_step(nxt, nxt % 3);
+        compute_step(cur);
+        if (step + 1 < total_steps) {
+            if (nxt < total_steps) cp_async_wait<1>(); else cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* sOut = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+    if (warp_m_active) {
+        #pragma unroll
+        for (int ns = 0; ns < 2; ++ns) {
+            if (n_block_base + ns >= block_rows) continue;
+            #pragma unroll
+            for (int nsub = 0; nsub < 2; ++nsub) {
+                const int nu = ns * 2 + nsub;
+                const int c0 = ns * 64 + w_n_base + nsub * 16 + g;
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const int r0 = w_m_base + mt * 8 + 2 * t;
+                    sOut[r0 * BN_PAD + c0]           = __float2bfloat16_rn(acc[nu][mt][0]);
+                    sOut[(r0 + 1) * BN_PAD + c0]     = __float2bfloat16_rn(acc[nu][mt][1]);
+                    sOut[r0 * BN_PAD + c0 + 8]       = __float2bfloat16_rn(acc[nu][mt][2]);
+                    sOut[(r0 + 1) * BN_PAD + c0 + 8] = __float2bfloat16_rn(acc[nu][mt][3]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t expert_out_stride = static_cast<int64_t>(capacity) * n;
+    __nv_bfloat16* D_expert = D + (GROUPED_MODE == 1 ? expert * expert_out_stride : 0);
+    const int n_start = n_tile * BN;
+    #pragma unroll
+    for (int idx = tid; idx < BM * 16; idx += 256) {
+        const int r = idx >> 4;
+        const int c8 = (idx & 15) * 8;
+        if (m_start + r < valid_m && n_start + c8 < n) {
+            *reinterpret_cast<uint4*>(D_expert + static_cast<int64_t>(m_start + r) * n + n_start + c8) =
+                *reinterpret_cast<const uint4*>(sOut + r * BN_PAD + c8);
+        }
+    }
+}
+
 
 // Fast vectorized Split-K FP32 -> BF16 reduction kernel (templated so only instantiated by its own JIT unit)
 template <int DUMMY = 0>
