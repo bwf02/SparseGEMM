@@ -372,7 +372,8 @@ sm80_hybrid_sparse_cp_async_kernel(
             }
             #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
-                if (mt + 1 < M_TILES) {
+                if (w_m_base + mt * 8 >= rem_m) break;
+                if (mt + 1 < M_TILES && (w_m_base + (mt + 1) * 8 < rem_m)) {
                     const int a_row = w_m_base + (mt + 1) * 8 + (lane_id & 7);
                     const int a_chunk = kt * 4 + (lane_id >> 3);
                     const int a_sc = swizzle64_chunk(a_row, a_chunk);
@@ -382,7 +383,7 @@ sm80_hybrid_sparse_cp_async_kernel(
                 mma_sp_m16n8k32(
                     acc[ns][mt][0], acc[ns][mt][1], acc[ns][mt][2], acc[ns][mt][3],
                     a0, a1, a2, a3, b_cur[0], b_cur[1], b_cur[2], b_cur[3], meta);
-                if (mt + 1 < M_TILES) {
+                if (mt + 1 < M_TILES && (w_m_base + (mt + 1) * 8 < rem_m)) {
                     b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
                     b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
                 }
@@ -414,7 +415,8 @@ sm80_hybrid_sparse_cp_async_kernel(
             }
             #pragma unroll
             for (int mt = 0; mt < M_TILES; mt += 2) {
-                if (mt + 2 < M_TILES) {
+                if (w_m_base + mt * 8 >= rem_m) break;
+                if (mt + 2 < M_TILES && (w_m_base + (mt + 2) * 8 < rem_m)) {
                     const int a_row = w_m_base + (mt + 2) * 8 + sub_m;
                     const int a_chunk = kt * 2 + sub_c;
                     const int a_sc = swizzle64_chunk(a_row, a_chunk);
@@ -424,9 +426,11 @@ sm80_hybrid_sparse_cp_async_kernel(
                 mma_dense_m16n8k16(
                     acc[ns][mt][0], acc[ns][mt][1], acc[ns][mt][2], acc[ns][mt][3],
                     a0, a1, a2, a3, b_cur[0], b_cur[1]);
-                mma_dense_m16n8k16(
-                    acc[ns][mt + 1][0], acc[ns][mt + 1][1], acc[ns][mt + 1][2], acc[ns][mt + 1][3],
-                    a0, a1, a2, a3, b_cur[2], b_cur[3]);
+                if (w_m_base + (mt + 1) * 8 < rem_m) {
+                    mma_dense_m16n8k16(
+                        acc[ns][mt + 1][0], acc[ns][mt + 1][1], acc[ns][mt + 1][2], acc[ns][mt + 1][3],
+                        a0, a1, a2, a3, b_cur[2], b_cur[3]);
+                }
                 if (mt + 2 < M_TILES) {
                     b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
                     b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
