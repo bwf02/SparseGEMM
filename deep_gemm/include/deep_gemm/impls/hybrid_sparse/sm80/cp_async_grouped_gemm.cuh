@@ -107,7 +107,7 @@ __device__ __forceinline__ int swizzle16_chunk(int row, int chunk) {
 //   NUM_STAGES  : cp.async pipeline stages (2 or 3)
 //   GROUPED_MODE: 0 = 2D GEMM [M, K], 1 = Grouped Masked [E, capacity, K]
 //   USE_SPLIT_K : true = split K across grid_y for small-M tall-K 2D GEMM (writes FP32 partials)
-template <int BM, int BN, int BLOCK_N, int BLOCK_M, int NUM_STAGES, int GROUPED_MODE, bool USE_SPLIT_K = false>
+template <int BM, int BN, int BLOCK_N, int BLOCK_M, int NUM_STAGES, int GROUPED_MODE, bool USE_SPLIT_K = false, bool USE_AEP = false>
 __global__ void __launch_bounds__(((BM == 128 || BN == 128) ? 256 : 128), ((BM == 32 && BN == 64) ? 4 : ((BM == 128 && BN == 128) ? 1 : 2)))
 sm80_hybrid_sparse_cp_async_kernel(
     const __nv_bfloat16* __restrict__ A,
@@ -141,12 +141,57 @@ sm80_hybrid_sparse_cp_async_kernel(
     constexpr int M_TILES = WM / 8;
     constexpr int N_TILES_PER_WARP = N_SUBS;
 
+    int aep_num_active = 0;
+    int aep_total_tiles = 1;
+    const int aep_n_tiles = (n + BN - 1) / BN;
+    __shared__ int sActiveExp[USE_AEP ? 256 : 1];
+    __shared__ int sTilePrefix[USE_AEP ? 257 : 1];
+    __shared__ int sAepMeta[USE_AEP ? 2 : 1];
+    if constexpr (USE_AEP && GROUPED_MODE == 1) {
+        if (threadIdx.x == 0) {
+            int active = 0;
+            int prefix = 0;
+            sTilePrefix[0] = 0;
+            for (int e = 0; e < num_experts; ++e) {
+                const int vm = masked_m[e];
+                if (vm > 0) {
+                    const int mb = (vm + BM - 1) / BM;
+                    sActiveExp[active] = e;
+                    prefix += mb * aep_n_tiles;
+                    sTilePrefix[active + 1] = prefix;
+                    ++active;
+                }
+            }
+            sAepMeta[0] = active;
+            sAepMeta[1] = prefix;
+        }
+        __syncthreads();
+        aep_num_active = sAepMeta[0];
+        aep_total_tiles = sAepMeta[1];
+        if (aep_total_tiles == 0) return;
+    }
+
+    for (int aep_iter = (USE_AEP && GROUPED_MODE == 1) ? static_cast<int>(blockIdx.x) : 0;
+         aep_iter < aep_total_tiles;
+         aep_iter += (USE_AEP && GROUPED_MODE == 1) ? static_cast<int>(gridDim.x) : 1) {
+
     int n_tile = blockIdx.x;
     int expert = 0;
     int m_block = 0;
     int sk_id = 0;
 
-    if constexpr (GROUPED_MODE == 1) {
+    if constexpr (USE_AEP && GROUPED_MODE == 1) {
+        int lo = 0, hi = aep_num_active - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (sTilePrefix[mid] <= aep_iter) lo = mid;
+            else hi = mid - 1;
+        }
+        expert = sActiveExp[lo];
+        const int local_tile = aep_iter - sTilePrefix[lo];
+        m_block = local_tile / aep_n_tiles;
+        n_tile = local_tile % aep_n_tiles;
+    } else if constexpr (GROUPED_MODE == 1) {
         expert = blockIdx.y / m_blocks;
         m_block = blockIdx.y % m_blocks;
     } else if constexpr (GROUPED_MODE == 2) {
@@ -159,7 +204,7 @@ sm80_hybrid_sparse_cp_async_kernel(
             else hi = mid;
         }
         expert = lo;
-        if (row0 >= masked_m[expert]) return;
+        if (row0 >= masked_m[expert]) continue;
     } else if constexpr (USE_SPLIT_K) {
         sk_id = blockIdx.y / m_blocks;
         m_block = blockIdx.y % m_blocks;
@@ -181,7 +226,7 @@ sm80_hybrid_sparse_cp_async_kernel(
     const int valid_m = (GROUPED_MODE >= 1) ? masked_m[expert] : total_m;
     const int m_start = m_block * BM;
     if (m_start >= valid_m) {
-        return;
+        continue;
     }
 
     const int tid = threadIdx.x;
@@ -862,6 +907,10 @@ sm80_hybrid_sparse_cp_async_kernel(
                 *reinterpret_cast<const uint4*>(sOut + r * BN + c);
         }
     }
+    if constexpr (USE_AEP && GROUPED_MODE == 1) {
+        __syncthreads();
+    }
+    } // end aep_iter loop
 }
 
 // High-throughput Prefill kernel: 128x128, BK=32, NUM_STAGES=3 (48 KB SMEM -> 2 CTAs/SM on SM86!)

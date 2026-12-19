@@ -33,6 +33,7 @@ public:
         int num_stages;
         int grouped_mode;
         bool use_split_k;
+        bool use_aep;
         LaunchArgs launch_args;
     };
 
@@ -42,12 +43,13 @@ public:
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(
-        &deep_gemm::sm80_hybrid_sparse_cp_async_kernel<{}, {}, {}, {}, {}, {}, {}>);
+        &deep_gemm::sm80_hybrid_sparse_cp_async_kernel<{}, {}, {}, {}, {}, {}, {}, {}>);
     (void)ptr;
 }}
 )",
             args.bm, args.bn, args.block_n, args.block_m, args.num_stages,
-            args.grouped_mode, args.use_split_k ? "true" : "false");
+            args.grouped_mode, args.use_split_k ? "true" : "false",
+            args.use_aep ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel,
@@ -618,7 +620,12 @@ static void sm80_hybrid_block_sparse_bf16_cp_async_launch(
     const bool use_split_k = (split_k > 1);
     void* partial_ptr = use_split_k ? get_sm80_splitk_workspace(static_cast<int64_t>(split_k) * total_m * n, a.device()).data_ptr() : nullptr;
 
-    const int grid_y = (grouped_mode == 1) ? (num_experts * m_blocks) : (m_blocks * split_k);
+    const char* aep_env = std::getenv("SPARSE_GEMM_SM80_AEP");
+    const bool aep_enabled = (aep_env == nullptr) || (std::string(aep_env) != "0");
+    const bool use_aep = aep_enabled && (grouped_mode == 1) && !use_split_k &&
+                         (eff_tm == 32) && (tile_n == 64) && (num_experts <= 256);
+    const int grid_x = use_aep ? (num_sms * 4) : n_tiles;
+    const int grid_y = use_aep ? 1 : ((grouped_mode == 1) ? (num_experts * m_blocks) : (m_blocks * split_k));
     auto args = SM80HybridSparseCpAsyncRuntime::Args {
         .a = a.data_ptr(), .block_selector = block_selector.data_ptr(),
         .dense_values = dense_values.data_ptr(), .sparse_values = sparse_values.data_ptr(),
@@ -628,14 +635,17 @@ static void sm80_hybrid_block_sparse_bf16_cp_async_launch(
         .total_m = total_m, .n = n, .k = k, .num_experts = num_experts,
         .capacity = capacity, .m_blocks = m_blocks, .split_k = split_k,
         .bm = eff_tm, .bn = tile_n, .block_n = block_n, .block_m = block_m,
-        .num_stages = num_stages, .grouped_mode = grouped_mode, .use_split_k = use_split_k,
-        .launch_args = LaunchArgs({n_tiles, grid_y}, num_threads, smem_bytes, 1, false),
+        .num_stages = num_stages, .grouped_mode = grouped_mode,
+        .use_split_k = use_split_k, .use_aep = use_aep,
+        .launch_args = LaunchArgs({grid_x, grid_y}, num_threads, smem_bytes, 1, false),
     };
 
     const auto kernel_name = fmt::format(
-        "sm80_hybrid_sparse_{}_bm{}_bn{}_nm{}_{}_s{}{}",
+        "sm80_hybrid_sparse_{}_bm{}_bn{}_nm{}_{}_s{}{}{}",
         grouped_mode == 1 ? "grouped_masked" : (grouped_mode == 2 ? "grouped_contiguous" : "gemm2d"),
-        eff_tm, tile_n, block_n, block_m, num_stages, use_split_k ? "_splitk" : "");
+        eff_tm, tile_n, block_n, block_m, num_stages,
+        use_split_k ? "_splitk" : "",
+        use_aep ? "_aep" : "");
     const auto runtime = compiler->build(kernel_name, SM80HybridSparseCpAsyncRuntime::generate(args));
     SM80HybridSparseCpAsyncRuntime::launch(runtime, args);
     if (use_split_k) launch_sm80_splitk_reduce(partial_ptr, d.data_ptr(), static_cast<int64_t>(total_m) * n, split_k);
