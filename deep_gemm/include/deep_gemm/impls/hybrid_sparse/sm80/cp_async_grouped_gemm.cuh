@@ -3690,34 +3690,37 @@ sm80_dense2d_v6_kernel(
             const uint32_t lda_sp0 = ((wmb + (lid & 7)) * 64 + swizzle64_chunk(wmb + (lid & 7), lid >> 3) * 8) * 2;
             const uint16_t* lst = sSt + 2 * MAX_STEPS;
 
+            auto ld_mix_A = [&](int st, int stage) __attribute__((always_inline)) {
+                uint32_t sAp = sA_ld0 + stage * STG;
+                const __nv_bfloat16* gAp = gA0 + st * 64;
+                #pragma unroll
+                for (int p = 0; p < A_PASSES; ++p) {
+                    if constexpr (FULL_TILE) cp_async_cg_16_fast(sAp, gAp);
+                    else                     cp_async_cg_16_pred(sAp, gAp, (apred >> p) & 1u);
+                    sAp += 4096;
+                    asm volatile("add.s64 %0, %0, %1;\n" : "+l"(gAp) : "l"(stride_A32_bytes));
+                }
+            };
+            auto ld_mix_W = [&](int bg, uint8_t mb_ld, int stage, int ns) __attribute__((always_inline)) {
+                if (FULL_TILE || (nb0 + ns < block_rows)) {
+                    const uint32_t sW = sb + stage * STG + SA + ns * SW;
+                    const int64_t blk = static_cast<int64_t>(ns) * block_groups + bg;
+                    if ((mb_ld >> ns) & 1u) {
+                        cp_async_cg_16_fast(sW + sW_sp0, gW_sp_base + blk * 2048);
+                        if (wid == (4 + ns)) cp_async_ca_16_fast(sW + 4096 + lid * 16, gM_base + blk * 128);
+                    } else {
+                        cp_async_cg_16_fast(sW + sW_dn0,        gW_dn_base + blk * 4096);
+                        cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW_dn_base + blk * 4096 + 2048);
+                    }
+                }
+            };
             auto ld_mix = [&](int idx, int stage) {
                 if (idx < cnt) {
                     const int st = lst[idx];
-                    const uint8_t mb = sMask[st - step_begin];
-                    const int bg = st >> 1;
-                    uint32_t sAp = sA_ld0 + stage * STG;
-                    const __nv_bfloat16* gAp = gA0 + st * 64;
+                    const uint8_t mb_ld = sMask[st - step_begin];
+                    ld_mix_A(st, stage);
                     #pragma unroll
-                    for (int p = 0; p < A_PASSES; ++p) {
-                        if constexpr (FULL_TILE) cp_async_cg_16_fast(sAp, gAp);
-                        else                     cp_async_cg_16_pred(sAp, gAp, (apred >> p) & 1u);
-                        sAp += 4096;
-                        asm volatile("add.s64 %0, %0, %1;\n" : "+l"(gAp) : "l"(stride_A32_bytes));
-                    }
-                    #pragma unroll
-                    for (int ns = 0; ns < N_SUBS; ++ns) {
-                        if (FULL_TILE || (nb0 + ns < block_rows)) {
-                            const uint32_t sW = sb + stage * STG + SA + ns * SW;
-                            const int64_t blk = static_cast<int64_t>(ns) * block_groups + bg;
-                            if ((mb >> ns) & 1u) {
-                                cp_async_cg_16_fast(sW + sW_sp0, gW_sp_base + blk * 2048);
-                                if (wid == (4 + ns)) cp_async_ca_16_fast(sW + 4096 + lid * 16, gM_base + blk * 128);
-                            } else {
-                                cp_async_cg_16_fast(sW + sW_dn0,        gW_dn_base + blk * 4096);
-                                cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW_dn_base + blk * 4096 + 2048);
-                            }
-                        }
-                    }
+                    for (int ns = 0; ns < N_SUBS; ++ns) ld_mix_W(st >> 1, mb_ld, stage, ns);
                 }
                 cp_async_commit();
             };
@@ -3725,40 +3728,40 @@ sm80_dense2d_v6_kernel(
             for (int stg = 0; stg < NUM_STAGES - 1; ++stg) ld_mix(stg, stg);
             cp_async_wait<NUM_STAGES - 2>(); __syncthreads();
 
+            uint32_t b_tile[M_TILES][4];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sb + lda_sp0 + mt * 1024);
+            }
+
             for (int i = 0; i < cnt; ++i) {
                 const int cur_stg = i % NUM_STAGES;
                 const int ld_stg  = (i + NUM_STAGES - 1) % NUM_STAGES;
+                const bool has_ld = (i + NUM_STAGES - 1 < cnt);
+                const int st_ld   = has_ld ? static_cast<int>(lst[i + NUM_STAGES - 1]) : 0;
+                const uint8_t mb_ld = has_ld ? sMask[st_ld - step_begin] : 0;
                 const uint32_t sC = sb + cur_stg * STG;
                 const uint8_t mb = sMask[lst[i] - step_begin];
-                uint32_t b_tile[M_TILES][4];
-                // Preload ks=0 A tiles into registers (shared across all 4 N-subtiles)
-                #pragma unroll
-                for (int mt = 0; mt < M_TILES; ++mt) {
-                    ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + lda_sp0 + mt * 1024);
-                }
-                // Issue next-stage cp.async overlapped after A preload
-                if (i + NUM_STAGES - 1 < cnt) ld_mix(i + NUM_STAGES - 1, ld_stg);
 
                 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
-                    if (ks == 1) {
-                        #pragma unroll
-                        for (int mt = 0; mt < M_TILES; ++mt) {
-                            ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + (lda_sp0 ^ 64u) + mt * 1024);
-                        }
-                    }
                     #pragma unroll
                     for (int ns = 0; ns < N_SUBS; ++ns) {
                         const uint32_t sW = sC + SA + ns * SW;
                         const bool sp = (mb >> ns) & 1u;
+                        const bool preload_b1 = (ks == 0 && ns == N_SUBS - 1);
                         if (sp) {
-                            // Load all SUBS_PER_NS sparse weight + metadata tiles ONCE, reuse across all M_TILES!
                             uint32_t w0[SUBS_PER_NS][4];
                             uint32_t m_val[SUBS_PER_NS];
                             #pragma unroll
                             for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
                                 ldmatrix_x4(w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], sW + (ldw_sp0 ^ (ks * 32u)) + sub * 1024);
                                 ld_shared_u32(m_val[sub], sW + 4096 + (ks * 64 + ml0 + sub * 16) * 4);
+                            }
+                            if (ks == 0 && has_ld) {
+                                if (ns == 0) ld_mix_A(st_ld, ld_stg);
+                                ld_mix_W(st_ld >> 1, mb_ld, ld_stg, ns);
+                                if (ns == N_SUBS - 1) cp_async_commit();
                             }
                             #pragma unroll
                             for (int mt = 0; mt < M_TILES; ++mt) {
@@ -3769,14 +3772,21 @@ sm80_dense2d_v6_kernel(
                                                     w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3],
                                                     b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], m_val[sub]);
                                 }
+                                if (preload_b1) {
+                                    ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + (lda_sp0 ^ 64u) + mt * 1024);
+                                }
                             }
                         } else {
-                            // Load dense weight tiles ONCE per half-K (k16), reuse across all M_TILES!
                             uint32_t w0[SUBS_PER_NS][4], w1[SUBS_PER_NS][4];
                             #pragma unroll
                             for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
                                 ldmatrix_x4(w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], sW + (ldw_dn0 ^ ((ks * 2) * 32u)) + sub * 2048);
                                 ldmatrix_x4(w1[sub][0], w1[sub][1], w1[sub][2], w1[sub][3], sW + (ldw_dn0 ^ ((ks * 2 + 1) * 32u)) + sub * 2048);
+                            }
+                            if (ks == 0 && has_ld) {
+                                if (ns == 0) ld_mix_A(st_ld, ld_stg);
+                                ld_mix_W(st_ld >> 1, mb_ld, ld_stg, ns);
+                                if (ns == N_SUBS - 1) cp_async_commit();
                             }
                             #pragma unroll
                             for (int mt = 0; mt < M_TILES; ++mt) {
@@ -3785,17 +3795,32 @@ sm80_dense2d_v6_kernel(
                                     const int nu = ns * SUBS_PER_NS + sub;
                                     mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
                                                        w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], b_tile[mt][0], b_tile[mt][1]);
+                                }
+                            }
+                            #pragma unroll
+                            for (int mt = 0; mt < M_TILES; ++mt) {
+                                #pragma unroll
+                                for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
+                                    const int nu = ns * SUBS_PER_NS + sub;
                                     mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
                                                        w1[sub][0], w1[sub][1], w1[sub][2], w1[sub][3], b_tile[mt][2], b_tile[mt][3]);
+                                }
+                                if (preload_b1) {
+                                    ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + (lda_sp0 ^ 64u) + mt * 1024);
                                 }
                             }
                         }
                     }
                 }
                 if (i + 1 < cnt) {
-                    if (i + NUM_STAGES - 1 < cnt) cp_async_wait<NUM_STAGES - 2>();
-                    else                          cp_async_wait<0>();
+                    if (has_ld) cp_async_wait<NUM_STAGES - 2>();
+                    else        cp_async_wait<0>();
                     __syncthreads();
+                    const uint32_t sN = sb + ((i + 1) % NUM_STAGES) * STG;
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sN + lda_sp0 + mt * 1024);
+                    }
                 }
             }
             cp_async_wait<0>(); __syncthreads();
