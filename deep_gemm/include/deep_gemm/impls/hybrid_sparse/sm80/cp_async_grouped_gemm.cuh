@@ -108,7 +108,7 @@ __device__ __forceinline__ int swizzle16_chunk(int row, int chunk) {
 //   GROUPED_MODE: 0 = 2D GEMM [M, K], 1 = Grouped Masked [E, capacity, K]
 //   USE_SPLIT_K : true = split K across grid_y for small-M tall-K 2D GEMM (writes FP32 partials)
 template <int BM, int BN, int BLOCK_N, int BLOCK_M, int NUM_STAGES, int GROUPED_MODE, bool USE_SPLIT_K = false>
-__global__ void __launch_bounds__(((BM == 128 || BN == 128) ? 256 : 128), ((BM == 128 && BN == 128) ? 1 : 2))
+__global__ void __launch_bounds__(((BM == 128 || BN == 128) ? 256 : 128), ((BM == 32 && BN == 64) ? 4 : ((BM == 128 && BN == 128) ? 1 : 2)))
 sm80_hybrid_sparse_cp_async_kernel(
     const __nv_bfloat16* __restrict__ A,
     const int64_t* __restrict__ block_selector,
@@ -3844,35 +3844,97 @@ sm80_dense2d_v6_kernel(
                 const uint32_t sC = sb + cur_stg * STG;
 
                 if constexpr (N_SUBS == 2) {
-                    auto run_step_ns2 = [&](auto sp0_tag, auto sp1_tag) __attribute__((always_inline)) {
-                        // ks = 0: zero-branch compile-time specialized ping-pong!
-                        load_w_tag(sC, sp0_tag, 0, 1, 1);
-                        if (has_ld) ld_mix_A(st_ld, ld_stg);
-                        run_nu_tag(0, 0, sp0_tag, false, 0);
-
-                        load_w_tag(sC, sp1_tag, 0, 2, 0);
-                        if (has_ld) {
-                            ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 0);
-                            ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 1);
-                            cp_async_commit();
+                    auto cp_A_mix_half = [&](int st, int stage, int half) __attribute__((always_inline)) {
+                        constexpr int HP = A_PASSES / 2;
+                        const int p0 = half * HP;
+                        uint32_t sAp = sA_ld0 + stage * STG + p0 * 4096;
+                        const __nv_bfloat16* gAp = gA0 + static_cast<int64_t>(p0 * 32) * k + st * 64;
+                        #pragma unroll
+                        for (int dp = 0; dp < HP; ++dp) {
+                            if constexpr (FULL_TILE) cp_async_cg_16_fast(sAp, gAp);
+                            else                     cp_async_cg_16_pred(sAp, gAp, (apred >> (p0 + dp)) & 1u);
+                            sAp += 4096;
+                            asm volatile("add.s64 %0, %0, %1;\n" : "+l"(gAp) : "l"(stride_A32_bytes));
                         }
-                        run_nu_tag(1, 1, sp0_tag, false, 0);
+                    };
+                    // 26-reg zero-spill M_PAIRS .reuse inner loop for N_SUBS == 2 (1 sparse subblock = 10 regs, 1 dense subblock = 16 regs!)
+                    auto run_step_ns2 = [&](auto sp0_tag) __attribute__((always_inline)) {
+                        constexpr bool SP0 = decltype(sp0_tag)::value;
+                        constexpr int NS_SP = SP0 ? 0 : 1;
+                        constexpr int NS_DN = SP0 ? 1 : 0;
+                        constexpr int NU_SP0 = NS_SP * 2;
+                        constexpr int NU_DN0 = NS_DN * 2;
 
-                        load_w_tag(sC, sp1_tag, 0, 3, 1);
-                        run_nu_tag(2, 0, sp1_tag, false, 0);
+                        uint32_t wsp[2][4], wdn0[2][4], wdn1[2][4];
+                        uint32_t msp[2];
 
-                        load_w_tag(sC, sp0_tag, 1, 0, 0);
-                        run_nu_tag(3, 1, sp1_tag, true, sC + (lda_sp0 ^ 64u));
+                        auto load_all_w = [&](uint32_t sBase, int ks) __attribute__((always_inline)) {
+                            const uint32_t sW_sp = sBase + SA + NS_SP * SW;
+                            const uint32_t sW_dn = sBase + SA + NS_DN * SW;
+                            #pragma unroll
+                            for (int sub = 0; sub < 2; ++sub) {
+                                ld_shared_u32(msp[sub], sW_sp + 4096 + (ks * 64 + ml0 + sub * 16) * 4);
+                                ldmatrix_x4(wsp[sub][0], wsp[sub][1], wsp[sub][2], wsp[sub][3], sW_sp + (ldw_sp0 ^ (ks * 32u)) + sub * 1024);
+                                ldmatrix_x4(wdn0[sub][0], wdn0[sub][1], wdn0[sub][2], wdn0[sub][3], sW_dn + (ldw_dn0 ^ ((ks * 2) * 32u)) + sub * 2048);
+                                ldmatrix_x4(wdn1[sub][0], wdn1[sub][1], wdn1[sub][2], wdn1[sub][3], sW_dn + (ldw_dn0 ^ ((ks * 2 + 1) * 32u)) + sub * 2048);
+                            }
+                        };
+                        auto run_mp = [&](int mp) __attribute__((always_inline)) {
+                            const int i0 = mp * 2, i1 = mp * 2 + 1;
+                            // Pure 12-HMMA inner block -> full SASS .reuse on b_tile[i0] & b_tile[i1] across all 4 nu!
+                            #pragma unroll
+                            for (int sub = 0; sub < 2; ++sub) {
+                                mma_sp_m16n8k32(acc[NU_SP0 + sub][i0][0], acc[NU_SP0 + sub][i0][1], acc[NU_SP0 + sub][i0][2], acc[NU_SP0 + sub][i0][3],
+                                                wsp[sub][0], wsp[sub][1], wsp[sub][2], wsp[sub][3],
+                                                b_tile[i0][0], b_tile[i0][1], b_tile[i0][2], b_tile[i0][3], msp[sub]);
+                                mma_sp_m16n8k32(acc[NU_SP0 + sub][i1][0], acc[NU_SP0 + sub][i1][1], acc[NU_SP0 + sub][i1][2], acc[NU_SP0 + sub][i1][3],
+                                                wsp[sub][0], wsp[sub][1], wsp[sub][2], wsp[sub][3],
+                                                b_tile[i1][0], b_tile[i1][1], b_tile[i1][2], b_tile[i1][3], msp[sub]);
+                            }
+                            #pragma unroll
+                            for (int sub = 0; sub < 2; ++sub) {
+                                mma_dense_m16n8k16(acc[NU_DN0 + sub][i0][0], acc[NU_DN0 + sub][i0][1], acc[NU_DN0 + sub][i0][2], acc[NU_DN0 + sub][i0][3],
+                                                   wdn0[sub][0], wdn0[sub][1], wdn0[sub][2], wdn0[sub][3], b_tile[i0][0], b_tile[i0][1]);
+                                mma_dense_m16n8k16(acc[NU_DN0 + sub][i0][0], acc[NU_DN0 + sub][i0][1], acc[NU_DN0 + sub][i0][2], acc[NU_DN0 + sub][i0][3],
+                                                   wdn1[sub][0], wdn1[sub][1], wdn1[sub][2], wdn1[sub][3], b_tile[i0][2], b_tile[i0][3]);
+                                mma_dense_m16n8k16(acc[NU_DN0 + sub][i1][0], acc[NU_DN0 + sub][i1][1], acc[NU_DN0 + sub][i1][2], acc[NU_DN0 + sub][i1][3],
+                                                   wdn0[sub][0], wdn0[sub][1], wdn0[sub][2], wdn0[sub][3], b_tile[i1][0], b_tile[i1][1]);
+                                mma_dense_m16n8k16(acc[NU_DN0 + sub][i1][0], acc[NU_DN0 + sub][i1][1], acc[NU_DN0 + sub][i1][2], acc[NU_DN0 + sub][i1][3],
+                                                   wdn1[sub][0], wdn1[sub][1], wdn1[sub][2], wdn1[sub][3], b_tile[i1][2], b_tile[i1][3]);
+                            }
+                        };
 
-                        // ks = 1
-                        load_w_tag(sC, sp0_tag, 1, 1, 1);
-                        run_nu_tag(0, 0, sp0_tag, false, 0);
+                        // ks = 0: load 26 weight regs, run M_PAIRS with spread cp.async + ks=1 b_tile reload
+                        load_all_w(sC, 0);
+                        #pragma unroll
+                        for (int mp = 0; mp < M_PAIRS; ++mp) {
+                            run_mp(mp);
+                            const int i0 = mp * 2, i1 = mp * 2 + 1;
+                            ldmatrix_x4(b_tile[i0][0], b_tile[i0][1], b_tile[i0][2], b_tile[i0][3], sC + (lda_sp0 ^ 64u) + i0 * 1024);
+                            ldmatrix_x4(b_tile[i1][0], b_tile[i1][1], b_tile[i1][2], b_tile[i1][3], sC + (lda_sp0 ^ 64u) + i1 * 1024);
+                            if (has_ld) {
+                                if constexpr (M_PAIRS >= 4) {
+                                    if (mp == 0) cp_A_mix_half(st_ld, ld_stg, 0);
+                                    if (mp == 1) cp_A_mix_half(st_ld, ld_stg, 1);
+                                    if (mp == 2) ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 0);
+                                    if (mp == 3) { ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 1); cp_async_commit(); }
+                                } else {
+                                    if (mp == 0) {
+                                        cp_A_mix_half(st_ld, ld_stg, 0);
+                                        cp_A_mix_half(st_ld, ld_stg, 1);
+                                        ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 0);
+                                        ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 1);
+                                        cp_async_commit();
+                                    }
+                                }
+                            }
+                        }
 
-                        load_w_tag(sC, sp1_tag, 1, 2, 0);
-                        run_nu_tag(1, 1, sp0_tag, false, 0);
-
-                        load_w_tag(sC, sp1_tag, 1, 3, 1);
-                        run_nu_tag(2, 0, sp1_tag, false, 0);
+                        // ks = 1: load 26 weight regs, then barrier BEFORE last mp to hide next-stage b_tile reload!
+                        load_all_w(sC, 1);
+                        constexpr int PRE_BAR = (M_PAIRS >= 2) ? (M_PAIRS - 1) : 0;
+                        #pragma unroll
+                        for (int mp = 0; mp < PRE_BAR; ++mp) run_mp(mp);
 
                         uint32_t sN = 0;
                         if (has_nx) {
@@ -3881,12 +3943,25 @@ sm80_dense2d_v6_kernel(
                             __syncthreads();
                             sN = sb + ((i + 1) % NUM_STAGES) * STG;
                             mb = sMask[lst[i + 1] - step_begin];
-                            load_w(sN, mb, 0, 0, 0);
+                            #pragma unroll
+                            for (int mp = 0; mp < PRE_BAR; ++mp) {
+                                const int i0 = mp * 2, i1 = mp * 2 + 1;
+                                ldmatrix_x4(b_tile[i0][0], b_tile[i0][1], b_tile[i0][2], b_tile[i0][3], sN + lda_sp0 + i0 * 1024);
+                                ldmatrix_x4(b_tile[i1][0], b_tile[i1][1], b_tile[i1][2], b_tile[i1][3], sN + lda_sp0 + i1 * 1024);
+                            }
                         }
-                        run_nu_tag(3, 1, sp1_tag, has_nx, sN + lda_sp0);
+                        #pragma unroll
+                        for (int mp = PRE_BAR; mp < M_PAIRS; ++mp) {
+                            run_mp(mp);
+                            if (has_nx) {
+                                const int i0 = mp * 2, i1 = mp * 2 + 1;
+                                ldmatrix_x4(b_tile[i0][0], b_tile[i0][1], b_tile[i0][2], b_tile[i0][3], sN + lda_sp0 + i0 * 1024);
+                                ldmatrix_x4(b_tile[i1][0], b_tile[i1][1], b_tile[i1][2], b_tile[i1][3], sN + lda_sp0 + i1 * 1024);
+                            }
+                        }
                     };
-                    if (mb & 1u) run_step_ns2(TrueTag{}, FalseTag{});
-                    else         run_step_ns2(FalseTag{}, TrueTag{});
+                    if (mb & 1u) run_step_ns2(TrueTag{});
+                    else         run_step_ns2(FalseTag{});
                 } else {
                     // ks = 0: ping-pong w[0]/w[1] across nu=0..3, overlap cp.async + ks=1 b_tile reload
                     load_w(sC, mb, 0, 1, 1);
