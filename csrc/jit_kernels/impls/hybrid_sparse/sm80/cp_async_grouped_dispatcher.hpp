@@ -432,15 +432,15 @@ static void sm80_hybrid_block_sparse_bf16_cp_async_launch(
     }
 
     // SM80 (A100, 164 KB SMEM) Scoped Zero-Spill V6 2D HiBNM (1:2 64x64) path:
-    // Supports BM in {64, 128, 192, 256}, BN in {128, 256}, 3/4-stage, Pure DP + Uniform L2 Split-K + Hybrid Stream-K!
+    // Supports BM in {64, 128, 192, 256}, BN in {64, 128, 256}, 3/4-stage, Pure DP + Uniform L2 Split-K + Hybrid Stream-K!
     if (arch_pair.first == 8 and arch_pair.second == 0 and grouped_mode == 0 and
         block_n == 1 and block_m == 2 and (k / 64) <= 512 and
-        (tile_n == 128 or tile_n == 256) and
-        (tile_m == 64 or tile_m == 128 or tile_m == 192 or tile_m == 256)) {
+        ((tile_n == 64 and (tile_m == 128 or tile_m == 256) and sched_mode >= 0) or
+         ((tile_n == 128 or tile_n == 256) and (tile_m == 64 or tile_m == 128 or tile_m == 192 or tile_m == 256)))) {
         const int eff_bm = tile_m;
-        const int eff_bn = (eff_bm == 128 and tile_n == 256) ? 256 : 128;
-        const int eff_stages = (eff_bm == 128 and eff_bn == 128 and num_stages == 4) ? 4 : 3;
-        const int min_blocks = (eff_bm == 64) ? 2 : 1;
+        const int eff_bn = (tile_n == 64) ? 64 : ((eff_bm == 128 and tile_n == 256) ? 256 : 128);
+        const int eff_stages = ((eff_bn == 64 and num_stages == 4) or (eff_bm == 128 and eff_bn == 128 and num_stages == 4)) ? 4 : 3;
+        const int min_blocks = (eff_bm == 64 or (eff_bm == 128 and eff_bn == 64 and eff_stages == 3)) ? 2 : 1;
         const int eff_m_blocks = (total_m + eff_bm - 1) / eff_bm;
         const int eff_n_tiles  = (n + eff_bn - 1) / eff_bn;
         const int total_tiles  = eff_m_blocks * eff_n_tiles;

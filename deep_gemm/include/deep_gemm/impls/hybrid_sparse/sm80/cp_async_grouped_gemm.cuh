@@ -3073,10 +3073,10 @@ sm80_dense2d_v6_kernel(
     int max_peers,
     int group_m) {
 
-    constexpr int N_SUBS = BN / 64;                  // 2 (BN=128) or 4 (BN=256)
-    constexpr int WARPS_N = (BN == 256) ? 4 : 2;
+    constexpr int N_SUBS = BN / 64;                  // 1 (BN=64), 2 (BN=128), or 4 (BN=256)
+    constexpr int WARPS_N = (BN == 256) ? 4 : ((BN == 128) ? 2 : 1);
     constexpr int WARPS_M = 8 / WARPS_N;
-    constexpr int SUBS_PER_NS = 4 / N_SUBS;          // 2 (BN=128) or 1 (BN=256)
+    constexpr int SUBS_PER_NS = 4 / N_SUBS;          // 4 (BN=64), 2 (BN=128), or 1 (BN=256)
     constexpr int WM = BM / WARPS_M;                 // 16, 32, 48, 64
     constexpr int M_TILES = WM / 8;                  // 2, 4, 6, 8
     constexpr int M_PAIRS = M_TILES / 2;             // 1, 2, 3, 4
@@ -3252,10 +3252,10 @@ sm80_dense2d_v6_kernel(
             const uint32_t sW_sp0 = ((tid >> 2) * 32 + swizzle32_chunk(tid >> 2, tid & 3) * 8) * 2;
             const __nv_bfloat16* gW_sp_base = sparse_values + static_cast<int64_t>(nb0) * block_groups * 2048 + ((tid >> 2) * 32 + (tid & 3) * 8);
 
-            // All-256-thread symmetric metadata (4B/thread for BN=128, 8B/thread for BN=256 -> 0 warp divergence!)
-            constexpr int M_SHIFT = (N_SUBS == 2) ? 7 : 6;
-            constexpr int M_ELEMS = (N_SUBS == 2) ? 1 : 2;
-            const int ns_m = tid >> M_SHIFT;
+            // All-256-thread symmetric metadata (BN=64: tid<128 loads 4B; BN=128: 4B/thread; BN=256: 8B/thread)
+            constexpr int M_SHIFT = (N_SUBS == 4) ? 6 : 7;
+            constexpr int M_ELEMS = (N_SUBS == 4) ? 2 : 1;
+            const int ns_m = (N_SUBS == 1) ? 0 : (tid >> M_SHIFT);
             const int m_u32 = (tid & ((1 << M_SHIFT) - 1)) * M_ELEMS;
             const uint32_t sM_sym0 = SA + ns_m * SW + 4096 + m_u32 * 4;
             const uint32_t* gM_sym_base = hardware_metadata + static_cast<int64_t>(nb0 + ns_m) * block_groups * 128 + m_u32;
@@ -3290,8 +3290,13 @@ sm80_dense2d_v6_kernel(
                 }
                 if (FULL_TILE || (nb0 + ns_m < block_rows)) {
                     const uint32_t sM = sb + stage * STG + sM_sym0;
-                    if constexpr (N_SUBS == 2) cp_async_ca_4_fast(sM, gM_sym_base + static_cast<int64_t>(bg) * 128);
-                    else                       cp_async_ca_8_fast(sM, gM_sym_base + static_cast<int64_t>(bg) * 128);
+                    if constexpr (N_SUBS == 1) {
+                        if (tid < 128) cp_async_ca_4_fast(sM, gM_sym_base + static_cast<int64_t>(bg) * 128);
+                    } else if constexpr (N_SUBS == 2) {
+                        cp_async_ca_4_fast(sM, gM_sym_base + static_cast<int64_t>(bg) * 128);
+                    } else {
+                        cp_async_ca_8_fast(sM, gM_sym_base + static_cast<int64_t>(bg) * 128);
+                    }
                 }
             };
             auto ld_full = [&](int idx, int stage) __attribute__((always_inline)) {
@@ -3492,15 +3497,24 @@ sm80_dense2d_v6_kernel(
                 }
             };
             auto cp_W_dn_half = [&](int bg, int stage, int whalf) __attribute__((always_inline)) {
-                constexpr int NS_HALF = N_SUBS / 2;
-                #pragma unroll
-                for (int d = 0; d < NS_HALF; ++d) {
-                    const int ns = whalf * NS_HALF + d;
-                    if (FULL_TILE || (nb0 + ns < block_rows)) {
-                        const uint32_t sW = sb + stage * STG + SA + ns * SW;
-                        const __nv_bfloat16* gW = gW_dn_base + (static_cast<int64_t>(ns) * block_groups + bg) * 4096;
-                        cp_async_cg_16_fast(sW + sW_dn0,        gW);
-                        cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW + 2048);
+                if constexpr (N_SUBS == 1) {
+                    if (FULL_TILE || (nb0 < block_rows)) {
+                        const uint32_t sW = sb + stage * STG + SA;
+                        const __nv_bfloat16* gW = gW_dn_base + static_cast<int64_t>(bg) * 4096;
+                        if (whalf == 0) cp_async_cg_16_fast(sW + sW_dn0,        gW);
+                        else            cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW + 2048);
+                    }
+                } else {
+                    constexpr int NS_HALF = N_SUBS / 2;
+                    #pragma unroll
+                    for (int d = 0; d < NS_HALF; ++d) {
+                        const int ns = whalf * NS_HALF + d;
+                        if (FULL_TILE || (nb0 + ns < block_rows)) {
+                            const uint32_t sW = sb + stage * STG + SA + ns * SW;
+                            const __nv_bfloat16* gW = gW_dn_base + (static_cast<int64_t>(ns) * block_groups + bg) * 4096;
+                            cp_async_cg_16_fast(sW + sW_dn0,        gW);
+                            cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW + 2048);
+                        }
                     }
                 }
             };
@@ -3656,8 +3670,8 @@ sm80_dense2d_v6_kernel(
             cp_async_wait<0>(); __syncthreads();
         }
 
-        // ==================== LOOP M: MIXED STEPS ====================
-        if (sCtrl[2] > 0) {
+        // ==================== LOOP M: MIXED STEPS (eliminated at compile time when N_SUBS == 1!) ====================
+        if constexpr (N_SUBS > 1) if (sCtrl[2] > 0) {
             const int cnt = sCtrl[2];
             const int tid = threadIdx.x, wid = tid >> 5, lid = tid & 31;
             const int wn = wid & (WARPS_N - 1), wm = wid / WARPS_N;
