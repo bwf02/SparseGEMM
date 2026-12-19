@@ -237,6 +237,18 @@ sm80_hybrid_sparse_cp_async_kernel(
         }
     }
 
+    __shared__ uint8_t sSel[256];
+    const bool use_ssel = (GROUPED_MODE == 0 && N_SUBS == 1 && BLOCK_M == 2 && block_groups <= 256 && n_block_base < block_rows);
+    if constexpr (GROUPED_MODE == 0 && N_SUBS == 1 && BLOCK_M == 2) {
+        if (use_ssel) {
+            const int64_t sel_row_base0 = static_cast<int64_t>(n_block_base) * block_groups;
+            for (int g = tid; g < block_groups; g += NUM_THREADS) {
+                sSel[g] = static_cast<uint8_t>(block_selector[sel_row_base0 + g]);
+            }
+            __syncthreads();
+        }
+    }
+
     uint32_t stage_sparse_mask = 0u;
 
     auto issue_stage_load = [&](int kb, int stage) {
@@ -264,8 +276,15 @@ sm80_hybrid_sparse_cp_async_kernel(
             if (n_blk >= block_rows) {
                 continue;
             }
-            const int64_t sel_row_base = (static_cast<int64_t>(expert) * block_rows + n_blk) * block_groups;
-            const uint64_t sel = static_cast<uint64_t>(block_selector[sel_row_base + bg]);
+            uint64_t sel;
+            if constexpr (GROUPED_MODE == 0 && N_SUBS == 1 && BLOCK_M == 2) {
+                sel = use_ssel
+                    ? static_cast<uint64_t>(sSel[bg])
+                    : static_cast<uint64_t>(block_selector[static_cast<int64_t>(n_blk) * block_groups + bg]);
+            } else {
+                const int64_t sel_row_base = (static_cast<int64_t>(expert) * block_rows + n_blk) * block_groups;
+                sel = static_cast<uint64_t>(block_selector[sel_row_base + bg]);
+            }
             const int is_sparse = static_cast<int>((sel >> local_b) & 1ULL);
             const int bit_pos = stage * N_SUBS + ns;
             stage_sparse_mask = (stage_sparse_mask & ~(1u << bit_pos)) | (static_cast<uint32_t>(is_sparse) << bit_pos);
