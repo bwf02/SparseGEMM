@@ -3728,35 +3728,65 @@ sm80_dense2d_v6_kernel(
             for (int i = 0; i < cnt; ++i) {
                 const int cur_stg = i % NUM_STAGES;
                 const int ld_stg  = (i + NUM_STAGES - 1) % NUM_STAGES;
-                if (i + NUM_STAGES - 1 < cnt) ld_mix(i + NUM_STAGES - 1, ld_stg);
                 const uint32_t sC = sb + cur_stg * STG;
                 const uint8_t mb = sMask[lst[i] - step_begin];
-                #pragma unroll 1
+                uint32_t b_tile[M_TILES][4];
+                // Preload ks=0 A tiles into registers (shared across all 4 N-subtiles)
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + lda_sp0 + mt * 1024);
+                }
+                // Issue next-stage cp.async overlapped after A preload
+                if (i + NUM_STAGES - 1 < cnt) ld_mix(i + NUM_STAGES - 1, ld_stg);
+
+                #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
-                    uint32_t b_cur[4];
-                    #pragma unroll
-                    for (int mt = 0; mt < M_TILES; ++mt) {
-                        ldmatrix_x4(b_cur[0], b_cur[1], b_cur[2], b_cur[3], sC + (lda_sp0 ^ (ks * 64u)) + mt * 1024);
+                    if (ks == 1) {
                         #pragma unroll
-                        for (int ns = 0; ns < N_SUBS; ++ns) {
-                            const uint32_t sW = sC + SA + ns * SW;
-                            const bool sp = (mb >> ns) & 1u;
+                        for (int mt = 0; mt < M_TILES; ++mt) {
+                            ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], sC + (lda_sp0 ^ 64u) + mt * 1024);
+                        }
+                    }
+                    #pragma unroll
+                    for (int ns = 0; ns < N_SUBS; ++ns) {
+                        const uint32_t sW = sC + SA + ns * SW;
+                        const bool sp = (mb >> ns) & 1u;
+                        if (sp) {
+                            // Load all SUBS_PER_NS sparse weight + metadata tiles ONCE, reuse across all M_TILES!
+                            uint32_t w0[SUBS_PER_NS][4];
+                            uint32_t m_val[SUBS_PER_NS];
                             #pragma unroll
                             for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
-                                const int nu = ns * SUBS_PER_NS + sub;
-                                uint32_t w0[4];
-                                if (sp) {
-                                    uint32_t m_val;
-                                    ldmatrix_x4(w0[0], w0[1], w0[2], w0[3], sW + (ldw_sp0 ^ (ks * 32u)) + sub * 1024);
-                                    ld_shared_u32(m_val, sW + 4096 + (ks * 64 + ml0 + sub * 16) * 4);
+                                ldmatrix_x4(w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], sW + (ldw_sp0 ^ (ks * 32u)) + sub * 1024);
+                                ld_shared_u32(m_val[sub], sW + 4096 + (ks * 64 + ml0 + sub * 16) * 4);
+                            }
+                            #pragma unroll
+                            for (int mt = 0; mt < M_TILES; ++mt) {
+                                #pragma unroll
+                                for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
+                                    const int nu = ns * SUBS_PER_NS + sub;
                                     mma_sp_m16n8k32(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
-                                                    w0[0], w0[1], w0[2], w0[3], b_cur[0], b_cur[1], b_cur[2], b_cur[3], m_val);
-                                } else {
-                                    uint32_t w1[4];
-                                    ldmatrix_x4(w0[0], w0[1], w0[2], w0[3], sW + (ldw_dn0 ^ ((ks * 2) * 32u)) + sub * 2048);
-                                    ldmatrix_x4(w1[0], w1[1], w1[2], w1[3], sW + (ldw_dn0 ^ ((ks * 2 + 1) * 32u)) + sub * 2048);
-                                    mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3], w0[0], w0[1], w0[2], w0[3], b_cur[0], b_cur[1]);
-                                    mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3], w1[0], w1[1], w1[2], w1[3], b_cur[2], b_cur[3]);
+                                                    w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3],
+                                                    b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], m_val[sub]);
+                                }
+                            }
+                        } else {
+                            // Load dense weight tiles ONCE per half-K (k16), reuse across all M_TILES!
+                            uint32_t w0[SUBS_PER_NS][4], w1[SUBS_PER_NS][4];
+                            #pragma unroll
+                            for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
+                                ldmatrix_x4(w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], sW + (ldw_dn0 ^ ((ks * 2) * 32u)) + sub * 2048);
+                                ldmatrix_x4(w1[sub][0], w1[sub][1], w1[sub][2], w1[sub][3], sW + (ldw_dn0 ^ ((ks * 2 + 1) * 32u)) + sub * 2048);
+                            }
+                            #pragma unroll
+                            for (int mt = 0; mt < M_TILES; ++mt) {
+                                #pragma unroll
+                                for (int sub = 0; sub < SUBS_PER_NS; ++sub) {
+                                    const int nu = ns * SUBS_PER_NS + sub;
+                                    mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
+                                                       w0[sub][0], w0[sub][1], w0[sub][2], w0[sub][3], b_tile[mt][0], b_tile[mt][1]);
+                                    mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
+                                                       w1[sub][0], w1[sub][1], w1[sub][2], w1[sub][3], b_tile[mt][2], b_tile[mt][3]);
                                 }
                             }
                         }
