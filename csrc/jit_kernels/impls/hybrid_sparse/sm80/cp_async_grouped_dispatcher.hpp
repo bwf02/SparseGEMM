@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_set>
+
 #include "../../../../jit/compiler.hpp"
 #include "../../../../jit/kernel_runtime.hpp"
 
@@ -98,11 +100,16 @@ static void __instantiate_kernel() {{
 
     static void launch_impl(const KernelHandle& kernel,
                             const LaunchConfigHandle& config, Args args) {
+        static std::unordered_set<const void*> configured_kernels;
+        const void* key = reinterpret_cast<const void*>(kernel);
+        if (configured_kernels.find(key) == configured_kernels.end()) {
 #if CUDART_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
 #else
-        lazy_cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+            lazy_cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
 #endif
+            configured_kernels.insert(key);
+        }
         DG_CUDA_UNIFIED_CHECK(launch_kernel(
             kernel, config,
             args.a, args.block_selector, args.dense_values,
@@ -245,11 +252,16 @@ static void __instantiate_kernel() {{
 
     static void launch_impl(const KernelHandle& kernel,
                             const LaunchConfigHandle& config, Args args) {
+        static std::unordered_set<const void*> configured_kernels;
+        const void* key = reinterpret_cast<const void*>(kernel);
+        if (configured_kernels.find(key) == configured_kernels.end()) {
 #if CUDART_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
 #else
-        lazy_cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+            lazy_cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
 #endif
+            configured_kernels.insert(key);
+        }
         DG_CUDA_UNIFIED_CHECK(launch_kernel(
             kernel, config,
             args.a, args.block_selector, args.dense_values, args.sparse_values,
