@@ -295,10 +295,19 @@ static SM80L2PersistState& get_sm80_l2_state() {
     return st;
 }
 
+static bool is_stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
+           status != cudaStreamCaptureStatusNone;
+}
+
 static void reset_sm80_l2_persist_impl() {
     auto& st = get_sm80_l2_state();
     if (st.cur_win != 0 || st.cur_limit != 0) {
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        if (is_stream_capturing(stream)) {
+            return;
+        }
         cudaStreamAttrValue attr = {};
         attr.accessPolicyWindow.num_bytes = 0;
         cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
@@ -313,12 +322,15 @@ static void reset_sm80_l2_persist_impl() {
 }
 
 static void configure_sm80_l2_persist_a(const void* a_ptr, size_t a_bytes, bool enable) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (is_stream_capturing(stream)) {
+        return;
+    }
     if (!enable) {
         reset_sm80_l2_persist_impl();
         return;
     }
     auto& st = get_sm80_l2_state();
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const size_t win = std::min(a_bytes, static_cast<size_t>(16ULL * 1024 * 1024));
     if (st.cur_limit != win) {
         cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win);
