@@ -3681,6 +3681,7 @@ sm80_dense2d_v6_kernel(
             const uint32_t* gM_base = hardware_metadata + static_cast<int64_t>(nb0) * block_groups * 128 + lid * 4;
             const uint32_t sW_dn0 = ((tid >> 3) * 64 + swizzle64_chunk(tid >> 3, tid & 7) * 8) * 2;
             const __nv_bfloat16* gW_dn_base = dense_values + static_cast<int64_t>(nb0) * block_groups * 4096 + ((tid >> 3) * 64 + (tid & 7) * 8);
+            const uint32_t* gM_sym_base = hardware_metadata + static_cast<int64_t>(nb0) * block_groups * 128 + (tid & 127);
 
             const int wnb = wn * (64 / WARPS_N), wmb = wm * WM;
             const int wr = wnb + (lid & 15), wc = lid >> 4;
@@ -3707,7 +3708,11 @@ sm80_dense2d_v6_kernel(
                     const int64_t blk = static_cast<int64_t>(ns) * block_groups + bg;
                     if ((mb_ld >> ns) & 1u) {
                         cp_async_cg_16_fast(sW + sW_sp0, gW_sp_base + blk * 2048);
-                        if (wid == (4 + ns)) cp_async_ca_16_fast(sW + 4096 + lid * 16, gM_base + blk * 128);
+                        if constexpr (N_SUBS == 2) {
+                            if (tid < 128) cp_async_ca_4_fast(sW + 4096 + tid * 4, gM_sym_base + blk * 128);
+                        } else {
+                            if (wid == (4 + ns)) cp_async_ca_16_fast(sW + 4096 + lid * 16, gM_base + blk * 128);
+                        }
                     } else {
                         cp_async_cg_16_fast(sW + sW_dn0,        gW_dn_base + blk * 4096);
                         cp_async_cg_16_fast(sW + sW_dn0 + 4096, gW_dn_base + blk * 4096 + 2048);
@@ -3773,6 +3778,45 @@ sm80_dense2d_v6_kernel(
                 }
             };
 
+            auto load_w_tag = [&](uint32_t sBase, auto sp_tag, int ks, int nu, int slot) __attribute__((always_inline)) {
+                constexpr bool SP = decltype(sp_tag)::value;
+                const int ns = nu / SUBS_PER_NS;
+                const int sub = nu % SUBS_PER_NS;
+                const uint32_t sW = sBase + SA + ns * SW;
+                if constexpr (SP) {
+                    ldmatrix_x4(w0[slot][0], w0[slot][1], w0[slot][2], w0[slot][3], sW + (ldw_sp0 ^ (ks * 32u)) + sub * 1024);
+                    ld_shared_u32(mr[slot], sW + 4096 + (ks * 64 + ml0 + sub * 16) * 4);
+                } else {
+                    ldmatrix_x4(w0[slot][0], w0[slot][1], w0[slot][2], w0[slot][3], sW + (ldw_dn0 ^ ((ks * 2) * 32u)) + sub * 2048);
+                    ldmatrix_x4(w1[slot][0], w1[slot][1], w1[slot][2], w1[slot][3], sW + (ldw_dn0 ^ ((ks * 2 + 1) * 32u)) + sub * 2048);
+                }
+            };
+            auto run_nu_tag = [&](int nu, int slot, auto sp_tag, bool reload_b, uint32_t b_base) __attribute__((always_inline)) {
+                constexpr bool SP = decltype(sp_tag)::value;
+                if constexpr (SP) {
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        mma_sp_m16n8k32(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
+                                        w0[slot][0], w0[slot][1], w0[slot][2], w0[slot][3],
+                                        b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], mr[slot]);
+                        if (reload_b) {
+                            ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], b_base + mt * 1024);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
+                                           w0[slot][0], w0[slot][1], w0[slot][2], w0[slot][3], b_tile[mt][0], b_tile[mt][1]);
+                        mma_dense_m16n8k16(acc[nu][mt][0], acc[nu][mt][1], acc[nu][mt][2], acc[nu][mt][3],
+                                           w1[slot][0], w1[slot][1], w1[slot][2], w1[slot][3], b_tile[mt][2], b_tile[mt][3]);
+                        if (reload_b) {
+                            ldmatrix_x4(b_tile[mt][0], b_tile[mt][1], b_tile[mt][2], b_tile[mt][3], b_base + mt * 1024);
+                        }
+                    }
+                }
+            };
+
             uint8_t mb = sMask[lst[0] - step_begin];
             load_w(sb, mb, 0, 0, 0);
 
@@ -3785,46 +3829,92 @@ sm80_dense2d_v6_kernel(
                 const uint8_t mb_ld = has_ld ? sMask[st_ld - step_begin] : 0;
                 const uint32_t sC = sb + cur_stg * STG;
 
-                // ks = 0: ping-pong w[0]/w[1] across nu=0..3, overlap cp.async + ks=1 b_tile reload
-                load_w(sC, mb, 0, 1, 1);
-                if (has_ld) ld_mix_A(st_ld, ld_stg);
-                run_nu(0, 0, (mb >> (0 / SUBS_PER_NS)) & 1u, false, 0);
+                if constexpr (N_SUBS == 2) {
+                    auto run_step_ns2 = [&](auto sp0_tag, auto sp1_tag) __attribute__((always_inline)) {
+                        // ks = 0: zero-branch compile-time specialized ping-pong!
+                        load_w_tag(sC, sp0_tag, 0, 1, 1);
+                        if (has_ld) ld_mix_A(st_ld, ld_stg);
+                        run_nu_tag(0, 0, sp0_tag, false, 0);
 
-                load_w(sC, mb, 0, 2, 0);
-                if (has_ld) {
-                    #pragma unroll
-                    for (int ns_l = 0; ns_l < N_SUBS; ++ns_l) ld_mix_W(st_ld >> 1, mb_ld, ld_stg, ns_l);
-                    cp_async_commit();
+                        load_w_tag(sC, sp1_tag, 0, 2, 0);
+                        if (has_ld) {
+                            ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 0);
+                            ld_mix_W(st_ld >> 1, mb_ld, ld_stg, 1);
+                            cp_async_commit();
+                        }
+                        run_nu_tag(1, 1, sp0_tag, false, 0);
+
+                        load_w_tag(sC, sp1_tag, 0, 3, 1);
+                        run_nu_tag(2, 0, sp1_tag, false, 0);
+
+                        load_w_tag(sC, sp0_tag, 1, 0, 0);
+                        run_nu_tag(3, 1, sp1_tag, true, sC + (lda_sp0 ^ 64u));
+
+                        // ks = 1
+                        load_w_tag(sC, sp0_tag, 1, 1, 1);
+                        run_nu_tag(0, 0, sp0_tag, false, 0);
+
+                        load_w_tag(sC, sp1_tag, 1, 2, 0);
+                        run_nu_tag(1, 1, sp0_tag, false, 0);
+
+                        load_w_tag(sC, sp1_tag, 1, 3, 1);
+                        run_nu_tag(2, 0, sp1_tag, false, 0);
+
+                        uint32_t sN = 0;
+                        if (has_nx) {
+                            if (has_ld) cp_async_wait<NUM_STAGES - 2>();
+                            else        cp_async_wait<0>();
+                            __syncthreads();
+                            sN = sb + ((i + 1) % NUM_STAGES) * STG;
+                            mb = sMask[lst[i + 1] - step_begin];
+                            load_w(sN, mb, 0, 0, 0);
+                        }
+                        run_nu_tag(3, 1, sp1_tag, has_nx, sN + lda_sp0);
+                    };
+                    if (mb & 1u) run_step_ns2(TrueTag{}, FalseTag{});
+                    else         run_step_ns2(FalseTag{}, TrueTag{});
+                } else {
+                    // ks = 0: ping-pong w[0]/w[1] across nu=0..3, overlap cp.async + ks=1 b_tile reload
+                    load_w(sC, mb, 0, 1, 1);
+                    if (has_ld) ld_mix_A(st_ld, ld_stg);
+                    run_nu(0, 0, (mb >> (0 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    load_w(sC, mb, 0, 2, 0);
+                    if (has_ld) {
+                        #pragma unroll
+                        for (int ns_l = 0; ns_l < N_SUBS; ++ns_l) ld_mix_W(st_ld >> 1, mb_ld, ld_stg, ns_l);
+                        cp_async_commit();
+                    }
+                    run_nu(1, 1, (mb >> (1 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    load_w(sC, mb, 0, 3, 1);
+                    run_nu(2, 0, (mb >> (2 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    load_w(sC, mb, 1, 0, 0);
+                    run_nu(3, 1, (mb >> (3 / SUBS_PER_NS)) & 1u, true, sC + (lda_sp0 ^ 64u));
+
+                    // ks = 1: ping-pong w[0]/w[1], move barrier BEFORE nu=3 to hide next-stage w[0] & b_tile loads!
+                    load_w(sC, mb, 1, 1, 1);
+                    run_nu(0, 0, (mb >> (0 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    load_w(sC, mb, 1, 2, 0);
+                    run_nu(1, 1, (mb >> (1 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    load_w(sC, mb, 1, 3, 1);
+                    run_nu(2, 0, (mb >> (2 / SUBS_PER_NS)) & 1u, false, 0);
+
+                    uint32_t sN = 0;
+                    const bool sp3 = (mb >> (3 / SUBS_PER_NS)) & 1u;
+                    if (has_nx) {
+                        if (has_ld) cp_async_wait<NUM_STAGES - 2>();
+                        else        cp_async_wait<0>();
+                        __syncthreads();
+                        sN = sb + ((i + 1) % NUM_STAGES) * STG;
+                        mb = sMask[lst[i + 1] - step_begin];
+                        load_w(sN, mb, 0, 0, 0);
+                    }
+                    run_nu(3, 1, sp3, has_nx, sN + lda_sp0);
                 }
-                run_nu(1, 1, (mb >> (1 / SUBS_PER_NS)) & 1u, false, 0);
-
-                load_w(sC, mb, 0, 3, 1);
-                run_nu(2, 0, (mb >> (2 / SUBS_PER_NS)) & 1u, false, 0);
-
-                load_w(sC, mb, 1, 0, 0);
-                run_nu(3, 1, (mb >> (3 / SUBS_PER_NS)) & 1u, true, sC + (lda_sp0 ^ 64u));
-
-                // ks = 1: ping-pong w[0]/w[1], move barrier BEFORE nu=3 to hide next-stage w[0] & b_tile loads!
-                load_w(sC, mb, 1, 1, 1);
-                run_nu(0, 0, (mb >> (0 / SUBS_PER_NS)) & 1u, false, 0);
-
-                load_w(sC, mb, 1, 2, 0);
-                run_nu(1, 1, (mb >> (1 / SUBS_PER_NS)) & 1u, false, 0);
-
-                load_w(sC, mb, 1, 3, 1);
-                run_nu(2, 0, (mb >> (2 / SUBS_PER_NS)) & 1u, false, 0);
-
-                uint32_t sN = 0;
-                const bool sp3 = (mb >> (3 / SUBS_PER_NS)) & 1u;
-                if (has_nx) {
-                    if (has_ld) cp_async_wait<NUM_STAGES - 2>();
-                    else        cp_async_wait<0>();
-                    __syncthreads();
-                    sN = sb + ((i + 1) % NUM_STAGES) * STG;
-                    mb = sMask[lst[i + 1] - step_begin];
-                    load_w(sN, mb, 0, 0, 0);
-                }
-                run_nu(3, 1, sp3, has_nx, sN + lda_sp0);
             }
             cp_async_wait<0>(); __syncthreads();
         }
