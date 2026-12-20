@@ -28,6 +28,8 @@ from sparse_gemm.hybrid_sparse import (  # noqa: E402
     dense_to_hybrid_block_sparse,
     hybrid_block_sparse_gemm_ampere_cp_async,
 )
+from sparse_gemm.hybrid_sparse.kernel import describe_sm80_dense_2d_config
+import deep_gemm
 
 
 @dataclass(frozen=True)
@@ -119,17 +121,19 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
                     if m <= 32:
                         tm, tn, ns = 32, 64, 3
-                    elif m >= 256 and n >= 128 and ((m + 127) // 128) * ((n + 127) // 128) >= 128:
+                    elif m >= 128 and n >= 128:
                         tm, tn, ns = 128, 128, 3
                     else:
                         tm, tn, ns = 64, 128, 2
                     lat_fn = lambda: hybrid_block_sparse_gemm_ampere_cp_async(
-                        a, packed, out=out, tile_m=tm, tile_n=tn, num_stages=ns
+                        a, packed, out=out
                     )
                     lat_fn()
                     torch.cuda.synchronize()
                     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
                     lat_us = time_cuda(lat_fn, args.warmup, args.iterations)
+                    if cc == (8, 0):
+                        deep_gemm._C.reset_sm80_l2_persist()
                     res_by_m[m]["lattice_ampere_2d"] = lat_us
 
                     mm_fn = lambda: torch.mm(a, wt, out=out)
@@ -140,7 +144,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                     writer.writerow({
                         "model": model, "projection": proj, "backend": "lattice_ampere_2d",
                         "M": m, "N": n, "K": k, "dtype": "bf16",
-                        "config": f"cp_async_bm{tm}_bn{tn}_s{ns}",
+                        "config": describe_sm80_dense_2d_config(m, n, k) if cc == (8, 0) else f"cp_async_bm{tm}_bn{tn}_s{ns}",
                         "latency_us": f"{lat_us:.3f}",
                         "effective_tflops": f"{flops / (lat_us * 1e-6) / 1e12:.3f}",
                     })

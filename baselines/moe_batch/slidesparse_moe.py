@@ -25,26 +25,43 @@ class SlideSparseProjection:
             raise ValueError("SlideSparse serving requires CUDA BF16 [experts,N,K]")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("SlideSparse weights must be prepared before capture")
-        self.weight = prune_2_of_8(weight.detach())
+        pruned = prune_2_of_8(weight.detach())
+        self.orig_shape = tuple(pruned.shape)
+        self.dtype = pruned.dtype
         self.device = weight.device
+        expanded = slide_weight_2_of_8(pruned)
+        if offload_source:
+            self.weight = pruned.cpu()
+            del pruned
+        else:
+            self.weight = pruned
+        self.expanded_shape = tuple(expanded.shape)
         self.plans = {
-            256: SlideSparseBatch(slide_weight_2_of_8(self.weight), 256, allocate_output=False)
+            256: SlideSparseBatch(expanded, 256, allocate_output=False)
         }
+        del expanded
         self.compressed = self.plans[256].compressed
         self.workspace = self.plans[256].workspace
-        if offload_source:
-            self.weight = self.weight.cpu()
+        for dm in range(16, 256, 16):
+            self.plans[dm] = SlideSparseBatch(
+                None, dm, allocate_output=False,
+                compressed_reference=self.compressed,
+                workspace_reference=self.workspace,
+                shape=self.expanded_shape,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            self.workspace = self.plans[dm].workspace
 
     def __call__(self, activation: torch.Tensor) -> torch.Tensor:
         if activation.ndim != 3:
             raise ValueError("SlideSparse requires expert-padded [experts,M,K] input")
-        if activation.shape[0] != self.weight.shape[0] or activation.shape[2] != self.weight.shape[2]:
+        if activation.shape[0] != self.orig_shape[0] or activation.shape[2] != self.orig_shape[2]:
             raise ValueError("SlideSparse activation and weight dimensions disagree")
         valid_m = activation.shape[1]
         if self.chunk_m and valid_m > self.chunk_m:
-            # Bound temporary expansion, not the logical request or expert set.
             output = torch.empty(
-                (*activation.shape[:2], self.weight.shape[1]),
+                (*activation.shape[:2], self.orig_shape[1]),
                 device=activation.device, dtype=activation.dtype,
             )
             for start in range(0, valid_m, self.chunk_m):
@@ -57,12 +74,14 @@ class SlideSparseProjection:
         if m not in self.plans:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(f"Warm up SlideSparse expert capacity M={m} before capture")
-            expanded = slide_weight_2_of_8(self.weight.to(self.device))
             self.plans[m] = SlideSparseBatch(
-                expanded, m, allocate_output=False, compressed_reference=self.compressed,
+                None, m, allocate_output=False,
+                compressed_reference=self.compressed,
                 workspace_reference=self.workspace,
+                shape=self.expanded_shape,
+                dtype=self.dtype,
+                device=self.device,
             )
-            # Existing plans retain older buffers referenced by captured graphs.
             self.workspace = self.plans[m].workspace
         output = self.plans[m](slide_activation_2_of_8(activation))
         return output if m == valid_m else output[:, :valid_m]

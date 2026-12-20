@@ -20,6 +20,7 @@
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_naive.hpp"
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_wgmma_tma_fused_stsm_persistent_lane_ready_group_stage_output64x64.hpp"
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_wgmma_tma_fused_stsm_persistent_lane_ready_producer_metadata_copy_output128x64.hpp"
+#include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_dense_2d_splitk.hpp"
 #include "../utils/exception.hpp"
 #include "../utils/layout.hpp"
 
@@ -146,7 +147,13 @@ static void hybrid_block_sparse_bf16_gemm_ampere_cp_async(
         const int block_m,
         const int tile_m,
         const int num_stages,
-        const int tile_n) {
+        const int tile_n,
+        const int split_k,
+        const int sched_mode = -1,
+        const int dp_tiles = -1,
+        const int sk_param = 0,
+        const int group_m = 8,
+        const bool l2_persist_a = false) {
     DG_HOST_ASSERT(a.dim() == 2 and d.dim() == 2);
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and d.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(a.is_cuda() and d.is_cuda() and a.is_contiguous() and d.is_contiguous());
@@ -156,7 +163,42 @@ static void hybrid_block_sparse_bf16_gemm_ampere_cp_async(
     DG_HOST_ASSERT(d.size(0) == m);
     sm80_hybrid_block_sparse_bf16_cp_async_launch(
         a, block_selector, dense_values, sparse_values, hardware_metadata,
-        std::nullopt, d, m, n, k, 1, m, block_n, block_m, 0, tile_m, num_stages, tile_n);
+        std::nullopt, d, m, n, k, 1, m, block_n, block_m, 0, tile_m, num_stages, tile_n, split_k,
+        sched_mode, dp_tiles, sk_param, group_m, l2_persist_a);
+}
+
+static void reset_sm80_l2_persist() {
+    reset_sm80_l2_persist_impl();
+}
+
+
+static void hybrid_block_sparse_bf16_grouped_contiguous_ampere_cp_async(
+        const torch::Tensor& a,
+        const torch::Tensor& block_selector,
+        const torch::Tensor& dense_values,
+        const torch::Tensor& sparse_values,
+        const torch::Tensor& hardware_metadata,
+        const torch::Tensor& grouped_layout,
+        const torch::Tensor& d,
+        const int block_n,
+        const int block_m,
+        const int tile_m,
+        const int num_stages,
+        const int tile_n) {
+    DG_HOST_ASSERT(a.dim() == 2 and d.dim() == 2 and grouped_layout.dim() == 1);
+    DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and d.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(grouped_layout.scalar_type() == torch::kInt32);
+    DG_HOST_ASSERT(a.is_cuda() and d.is_cuda() and grouped_layout.is_cuda());
+    DG_HOST_ASSERT(a.is_contiguous() and d.is_contiguous() and grouped_layout.is_contiguous());
+    const int total_m = static_cast<int>(a.size(0));
+    const int k = static_cast<int>(a.size(1));
+    const int n = static_cast<int>(d.size(1));
+    const int num_experts = static_cast<int>(grouped_layout.size(0));
+    DG_HOST_ASSERT(d.size(0) == total_m);
+    sm80_hybrid_block_sparse_bf16_cp_async_launch(
+        a, block_selector, dense_values, sparse_values, hardware_metadata,
+        grouped_layout, d, total_m, n, k, num_experts, total_m,
+        block_n, block_m, 2, tile_m, num_stages, tile_n, 0);
 }
 
 static void hybrid_block_sparse_bf16_grouped_masked_ampere_cp_async(
@@ -384,7 +426,7 @@ static void hybrid_block_sparse_bf16_grouped_contiguous_wgmma_tma(
         block_m == 2 and (block_n == 1 or block_n == 2);
     if (use_output64x128_layout and
         (m_alignment == 64 or m_alignment == 128) and
-        total_m == 1024 and n % 128 == 0) {
+        total_m == 1024 and num_experts > 1 and n % 128 == 0) {
         sm90_hybrid_block_sparse_bf16_grouped_contiguous_output64x128_nm12_stage2_single_wg(
             a, block_selector, dense_values, sparse_values,
             hardware_metadata, grouped_layout, d, total_m, num_experts,
@@ -540,6 +582,28 @@ static void register_apis(pybind11::module_& m) {
         pybind11::arg("block_m"),
         pybind11::arg("tile_m") = 64,
         pybind11::arg("num_stages") = 2,
+        pybind11::arg("tile_n") = 128,
+        pybind11::arg("split_k") = 0,
+        pybind11::arg("sched_mode") = -1,
+        pybind11::arg("dp_tiles") = -1,
+        pybind11::arg("sk_param") = 0,
+        pybind11::arg("group_m") = 8,
+        pybind11::arg("l2_persist_a") = false);
+    m.def("reset_sm80_l2_persist", &reset_sm80_l2_persist);
+    m.def(
+        "hybrid_block_sparse_bf16_grouped_contiguous_ampere_cp_async",
+        &hybrid_block_sparse_bf16_grouped_contiguous_ampere_cp_async,
+        pybind11::arg("a"),
+        pybind11::arg("block_selector"),
+        pybind11::arg("dense_values"),
+        pybind11::arg("sparse_values"),
+        pybind11::arg("hardware_metadata"),
+        pybind11::arg("grouped_layout"),
+        pybind11::arg("d"),
+        pybind11::arg("block_n") = 1,
+        pybind11::arg("block_m") = 2,
+        pybind11::arg("tile_m") = 128,
+        pybind11::arg("num_stages") = 2,
         pybind11::arg("tile_n") = 128);
     m.def(
         "hybrid_block_sparse_bf16_grouped_masked_ampere_cp_async",
@@ -628,6 +692,19 @@ static void register_apis(pybind11::module_& m) {
         pybind11::arg("use_active_expert_prebind"),
         pybind11::arg("use_bitmask_selector_fast_path"),
         pybind11::arg("scheduler_trace") = pybind11::none());
+    m.def(
+        "hybrid_block_sparse_bf16_gemm_hopper_splitk",
+        &sm90_hybrid_block_sparse_bf16_dense_2d_splitk,
+        pybind11::arg("a"),
+        pybind11::arg("block_selector"),
+        pybind11::arg("dense_values"),
+        pybind11::arg("sparse_values"),
+        pybind11::arg("hardware_metadata"),
+        pybind11::arg("d"),
+        pybind11::arg("tile_m"),
+        pybind11::arg("num_stages"),
+        pybind11::arg("min_blocks"),
+        pybind11::arg("wait_count"));
 }
 
 } // namespace deep_gemm::hybrid_sparse

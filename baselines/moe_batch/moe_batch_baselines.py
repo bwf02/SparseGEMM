@@ -84,51 +84,67 @@ def dense_to_fixed_csr(weight: torch.Tensor):
 class SlideSparseBatch:
     """cuSPARSELt strided-batch plan for SlideSparse-expanded 16-bit operands."""
 
-    def __init__(self, weight: torch.Tensor, m: int, *, allocate_output: bool = True,
+    def __init__(self, weight: torch.Tensor | None, m: int, *, allocate_output: bool = True,
                  compressed_reference: torch.Tensor | None = None,
-                 workspace_reference: torch.Tensor | None = None):
-        if weight.dtype not in (torch.float16, torch.bfloat16) or not weight.is_cuda or weight.ndim != 3:
-            raise ValueError("weight must be CUDA FP16 or BF16 [batch,N,K]")
+                 workspace_reference: torch.Tensor | None = None,
+                 shape: tuple[int, int, int] | None = None,
+                 dtype: torch.dtype | None = None,
+                 device: torch.device | None = None):
+        if weight is not None:
+            if weight.dtype not in (torch.float16, torch.bfloat16) or not weight.is_cuda or weight.ndim != 3:
+                raise ValueError("weight must be CUDA FP16 or BF16 [batch,N,K]")
+            self.shape = tuple(weight.shape)
+            self.dtype = weight.dtype
+            dev = weight.device
+        else:
+            if compressed_reference is None or shape is None or dtype is None:
+                raise ValueError("shape, dtype, and compressed_reference required when weight is None")
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            dev = device if device is not None else compressed_reference.device
         self.lib = ctypes.CDLL(str(ROOT / "build/libslidesparse_batch.so"))
         self._bind()
-        self.shape = tuple(weight.shape)
         self.m = m
-        self.dtype = weight.dtype
         batches, n, k = self.shape
-        dtype_code = 0 if weight.dtype == torch.float16 else 1
+        dtype_code = 0 if self.dtype == torch.float16 else 1
         self.ctx = self.lib.slidesparse_batch_create(batches, m, n, k, dtype_code)
         if not self.ctx:
             self._raise("create")
         compressed_bytes = self.lib.slidesparse_batch_compressed_size(self.ctx)
         compress_ws_bytes = self.lib.slidesparse_batch_compress_workspace_size(self.ctx)
         matmul_ws_bytes = self.lib.slidesparse_batch_matmul_workspace_size(self.ctx)
-        # Initialize padding so bytewise layout validation is deterministic.
-        self.compressed = torch.zeros(compressed_bytes, device=weight.device, dtype=torch.uint8)
-        compress_ws = torch.empty(compress_ws_bytes, device="cuda", dtype=torch.uint8)
         if workspace_reference is not None:
-            if workspace_reference.device != weight.device:
+            if workspace_reference.device != dev:
                 self.close()
                 raise ValueError("Shared cuSPARSELt workspace is on another device")
             self.workspace = (
                 workspace_reference if workspace_reference.numel() >= matmul_ws_bytes
-                else torch.empty(matmul_ws_bytes, device=weight.device, dtype=torch.uint8)
+                else torch.empty(matmul_ws_bytes, device=dev, dtype=torch.uint8)
             )
         else:
-            self.workspace = torch.empty(matmul_ws_bytes, device=weight.device, dtype=torch.uint8)
-        status = self.lib.slidesparse_batch_compress(
-            self.ctx, weight.data_ptr(), self.compressed.data_ptr(),
-            compress_ws.data_ptr() if compress_ws_bytes else 0, self._stream()
-        )
-        if status:
-            self._raise("compress")
-        torch.cuda.current_stream().synchronize()
-        if compressed_reference is not None:
-            if not torch.equal(self.compressed, compressed_reference):
+            self.workspace = torch.empty(matmul_ws_bytes, device=dev, dtype=torch.uint8)
+        if compressed_reference is not None and weight is None:
+            if compressed_reference.numel() != compressed_bytes:
                 self.close()
-                raise ValueError("cuSPARSELt compressed layout differs across M plans")
+                raise ValueError("cuSPARSELt compressed size differs across M plans")
             self.compressed = compressed_reference
+        else:
+            self.compressed = torch.zeros(compressed_bytes, device=dev, dtype=torch.uint8)
+            compress_ws = torch.empty(compress_ws_bytes, device=dev, dtype=torch.uint8)
+            status = self.lib.slidesparse_batch_compress(
+                self.ctx, weight.data_ptr(), self.compressed.data_ptr(),
+                compress_ws.data_ptr() if compress_ws_bytes else 0, self._stream()
+            )
+            if status:
+                self._raise("compress")
+            torch.cuda.current_stream().synchronize()
+            if compressed_reference is not None:
+                if not torch.equal(self.compressed, compressed_reference):
+                    self.close()
+                    raise ValueError("cuSPARSELt compressed layout differs across M plans")
+                self.compressed = compressed_reference
         self.output = (
-            torch.empty((batches, m, n), device=weight.device, dtype=self.dtype)
+            torch.empty((batches, m, n), device=dev, dtype=self.dtype)
             if allocate_output else None
         )
 
