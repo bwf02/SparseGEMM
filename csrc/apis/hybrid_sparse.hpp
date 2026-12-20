@@ -20,6 +20,7 @@
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_naive.hpp"
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_wgmma_tma_fused_stsm_persistent_lane_ready_group_stage_output64x64.hpp"
 #include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_wgmma_tma_fused_stsm_persistent_lane_ready_producer_metadata_copy_output128x64.hpp"
+#include "../jit_kernels/impls/hybrid_sparse/sm90/sm90_hybrid_sparse_dense_2d_splitk.hpp"
 #include "../utils/exception.hpp"
 #include "../utils/layout.hpp"
 
@@ -425,7 +426,7 @@ static void hybrid_block_sparse_bf16_grouped_contiguous_wgmma_tma(
         block_m == 2 and (block_n == 1 or block_n == 2);
     if (use_output64x128_layout and
         (m_alignment == 64 or m_alignment == 128) and
-        total_m == 1024 and n % 128 == 0) {
+        total_m == 1024 and num_experts > 1 and n % 128 == 0) {
         sm90_hybrid_block_sparse_bf16_grouped_contiguous_output64x128_nm12_stage2_single_wg(
             a, block_selector, dense_values, sparse_values,
             hardware_metadata, grouped_layout, d, total_m, num_experts,
@@ -691,6 +692,19 @@ static void register_apis(pybind11::module_& m) {
         pybind11::arg("use_active_expert_prebind"),
         pybind11::arg("use_bitmask_selector_fast_path"),
         pybind11::arg("scheduler_trace") = pybind11::none());
+    m.def(
+        "hybrid_block_sparse_bf16_gemm_hopper_splitk",
+        &sm90_hybrid_block_sparse_bf16_dense_2d_splitk,
+        pybind11::arg("a"),
+        pybind11::arg("block_selector"),
+        pybind11::arg("dense_values"),
+        pybind11::arg("sparse_values"),
+        pybind11::arg("hardware_metadata"),
+        pybind11::arg("d"),
+        pybind11::arg("tile_m"),
+        pybind11::arg("num_stages"),
+        pybind11::arg("min_blocks"),
+        pybind11::arg("wait_count"));
 }
 
 } // namespace deep_gemm::hybrid_sparse
